@@ -1,0 +1,37 @@
+{
+  "source_revision": "5ab7b6bd91a0004a254622828b430b1e3a476aa0",
+  "solver_sha256": "c0327997d0abe92d9c0198a1aadfaa6489bccc42eb23d24b33c4623bd9c52dea",
+  "solver_flags": "h5fc -O3 -I.",
+  "python": "3.9.25",
+  "numpy": "1.23.5",
+  "h5py": "3.7.0",
+  "python_hdf5": "1.12.1",
+  "fortran": "GNU Fortran (GCC) 11.5.0 20240719 (Red Hat 11.5.0-14)",
+  "cpu": "Intel Core i7-6700K",
+  "maximum_concurrent_solver_processes": 4,
+  "openblas_num_threads": 1,
+  "benchmark_flags": "h5fc -O3 -march=native -ffp-contract=off -flto -I.",
+  "alternative_build_benchmark": [
+    {
+      "name": "pilot-base-medium-0.05",
+      "end": 100,
+      "standard_seconds": 27.82187795639038,
+      "alternate_seconds": 28.741560220718384,
+      "max_observable_abs_difference": 0.0
+    },
+    {
+      "name": "pilot-medium-0.05-s0-e0.1",
+      "end": 100,
+      "standard_seconds": 33.73057699203491,
+      "alternate_seconds": 36.201213359832764,
+      "max_observable_abs_difference": 0.0
+    },
+    {
+      "name": "pilot-medium-0.05-s0-e1e-05",
+      "end": 100,
+      "standard_seconds": 30.587468147277832,
+      "alternate_seconds": 26.116114139556885,
+      "max_observable_abs_difference": 0.0
+    }
+  ]
+}

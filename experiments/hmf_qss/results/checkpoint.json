@@ -1,0 +1,33 @@
+{
+  "paused_at": "2026-12-17T00:30:06.405694+09:00",
+  "total_window_elapsed_seconds": 2896.5287103652954,
+  "main_window_elapsed_seconds": 933.4426546096802,
+  "pilot_complete": 42,
+  "main_baseline_complete": true,
+  "main_perturbed_complete": 19,
+  "common_completed_seeds": [
+    0,
+    1,
+    2
+  ],
+  "planned_main_seeds": 48,
+  "planned_main_amplitudes": 6,
+  "paused_trajectories": [
+    {
+      "name": "main-s003-a1",
+      "verified_to": 200
+    },
+    {
+      "name": "main-s003-a2",
+      "verified_to": 200
+    },
+    {
+      "name": "main-s003-a3",
+      "verified_to": 200
+    },
+    {
+      "name": "main-s003-a4",
+      "verified_to": 200
+    }
+  ]
+}
