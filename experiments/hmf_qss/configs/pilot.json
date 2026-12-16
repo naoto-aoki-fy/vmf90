@@ -1,0 +1,90 @@
+{
+  "grids": {
+    "coarse": [
+      160,
+      233,
+      4
+    ],
+    "medium": [
+      320,
+      465,
+      4
+    ],
+    "fine": [
+      640,
+      929,
+      4
+    ],
+    "wide": [
+      320,
+      581,
+      5
+    ],
+    "finewide": [
+      640,
+      1161,
+      5
+    ]
+  },
+  "deadline_seconds": 5400,
+  "end": 300,
+  "baseline": [
+    [
+      "medium",
+      0.1
+    ],
+    [
+      "coarse",
+      0.1
+    ],
+    [
+      "wide",
+      0.1
+    ],
+    [
+      "medium",
+      0.05
+    ],
+    [
+      "fine",
+      0.1
+    ],
+    [
+      "fine",
+      0.05
+    ]
+  ],
+  "dt": 0.1,
+  "amplitudes": [
+    0.1,
+    0.001,
+    1e-05
+  ],
+  "count": 4,
+  "paired_grids": [
+    "coarse",
+    "medium"
+  ],
+  "extra": [
+    [
+      "medium",
+      0.05
+    ],
+    [
+      "wide",
+      0.1
+    ],
+    [
+      "fine",
+      0.1
+    ],
+    [
+      "fine",
+      0.05
+    ]
+  ],
+  "extended_baselines": {
+    "pilot-base-medium-0.1": 600,
+    "pilot-base-medium-0.05": 600
+  }
+}
