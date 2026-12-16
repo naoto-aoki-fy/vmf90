@@ -263,8 +263,8 @@ def scaling_figure(out, table, primary):
     fig.save(out / "05_scaling.svg")
 
 
-def divergence_figure(out, runs, trials, km, end):
-    fig = Figure("Baseline deviations and confirmed macroscopic divergence", 1050, 465)
+def divergence_figure(out, runs, trials, km, observed, fits, end):
+    fig = Figure("Baseline deviations and confirmed macroscopic divergence", 1050, 722)
     ax = Axis(fig, (75, 97, 415, 260), (5, end), (1e-10, .8), "Time", "Moving RMS of |M| − |M₀|",
               "Median by amplitude", log_y=True, y_ticks=[1e-9, 1e-7, 1e-5, 1e-3, .1])
     ax.line([5, end], [.01, .01], "#37404c", 1)
@@ -298,6 +298,34 @@ def divergence_figure(out, runs, trials, km, end):
     fig.legend(231, 413, [f"ε = {e:.1g}" for e in eps[3:]], COLORS[3:])
     fig.text(594, 414, "Dots mark right censoring. The 5-unit hold interval", size=11)
     fig.text(594, 430, "ends at the observation limit for censored runs.", size=11)
+    limits = min(eps)*.75, max(eps)/.75
+    ax = Axis(fig, (75, 498, 897, 146), limits, (0, end), "Perturbation RMS ε",
+              "Time", "Observed and censored divergence times, threshold 0.01", log_x=True,
+              x_ticks=sorted(eps))
+    for e, color in zip(eps, COLORS):
+        names = {run.path.name for run in trials[e]}
+        points = [row for row in observed if row["name"] in names and row["threshold"] == .01]
+        for point in points:
+            if point["event"] and point["tau"] <= end-5:
+                ax.scatter([e], [point["tau"]], color, 2, .45)
+        censored = sum(row["censored"] for row in km if row["epsilon"] == e and row["threshold"] == .01)
+        if censored:
+            px, py = ax.point(e, end-5)
+            fig.line(px-3, py+3, px+3, py-3, color, 2)
+            fig.text(px+6, py+3, f"{censored:g}", size=10, color=color)
+    fit = fits.get("0.01", {})
+    grid = np.geomspace(min(eps), max(eps), 200)
+    for model, color in (("logarithmic", "#243440"), ("power", "#895d40")):
+        if model in fit and fit[model]["optimizer_converged"]:
+            params = fit[model]
+            times = (params["A"]+params["B"]*np.log(1/grid) if model == "logarithmic"
+                     else params["C"]*grid**(-params["gamma"]))
+            visible = (times >= 0) & (times <= end)
+            ax.line(grid[visible], times[visible], color, 1.35)
+    if "logarithmic" in fit:
+        fig.legend(91, 531, [f'{kind.capitalize()} median (AIC {fit[kind]["AIC"]:.1f})'
+                             for kind in ("logarithmic", "power")], ["#243440", "#895d40"])
+    fig.text(75, 699, "Slashes mark censoring at the analysis horizon. The adjacent value is the count.", size=11)
     fig.save(out / "06_divergence.svg")
 
 
@@ -314,7 +342,7 @@ def convergence_figure(out, pairs, screens, primary):
                       for r in items]
         high = max(.008, max(magnitudes)*1.25)
         ax = Axis(fig, (x0, 87, 253, 140), (.45, len(items)+.55), (1e-12, high),
-                  "Paired comparisons", "|Difference in mean |M||", kind.capitalize(), log_y=True, x_ticks=[])
+                  "Paired comparisons", "Absolute mean difference", kind.capitalize(), log_y=True, x_ticks=[])
         ax.scatter(np.arange(1, len(items)+1), np.maximum(1e-12, magnitudes), COLORS[i])
         ax.line([.45, len(items)+.55], [.005, .005], "#61747f", 1)
         fig.text(x0, 255, f"{len(items)} matched comparisons", size=10)
@@ -434,13 +462,16 @@ def plot(raw, results, configs):
     distribution_figure(out, qss, trials, primary)
     scaling_figure(out, table("spread", ("start", "end", "epsilon", "sd", "sd_lo", "sd_hi",
                                         "variance", "variance_lo", "variance_hi")), primary)
+    inference = read_json(results / "inference.json")
     divergence_figure(out, runs, trials,
-                      table("kaplan_meier", ("epsilon", "threshold", "time", "survival", "censored")), end)
+                      table("kaplan_meier", ("epsilon", "threshold", "time", "survival", "censored")),
+                      table("divergence", ("threshold", "tau"), ("event",)),
+                      inference["divergence_fits"], end)
     convergence_figure(out, table("convergence", ("start", "end", "epsilon", "baseline_mean_difference",
                                                  "response_difference")),
                        table("numerical_screen", ("start", "end", "epsilon", "ratio")), primary)
     phase_figure(out, runs, primary, end)
-    modality_figure(out, read_json(results / "inference.json"), primary)
+    modality_figure(out, inference, primary)
 
 
 def cli():

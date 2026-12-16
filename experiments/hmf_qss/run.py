@@ -98,7 +98,7 @@ def execute_locked(case, grid, table, work, solver, solver_hash, deadline):
     if n_steps < 1 or not math.isclose(n_steps * case.dt, INTERVAL):
         raise ValueError("Time step must divide the observable interval")
     repack = shutil.which("h5repack")
-    modes = [] if table is None else table["modes"]
+    modes = [] if table is None else [list(mode) for mode in table["modes"]]
     coefficients = [] if table is None else table["accepted"][case.seed]["coefficients"]
     settings = dict(case=asdict(case), dimensions=asdict(grid), solver_sha256=solver_hash,
                     modes=modes, coefficients=coefficients)
@@ -115,6 +115,20 @@ def execute_locked(case, grid, table, work, solver, solver_hash, deadline):
         write_json(config, settings)
     state = work / "status.json"
     outcome = read_json(state) if state.exists() else dict(segments=[], attempts=[])
+    known = {attempt["path"] for attempt in outcome["attempts"]}
+    for orphan in work.glob("*-*-*/HMF_in"):
+        # Recover attempt records from interrupted invocations predating the running journal.
+        first, last, _ = map(int, orphan.parent.name.split("-"))
+        relative = str(orphan.with_name("hmf.h5").relative_to(work))
+        if relative not in known:
+            outcome["attempts"].append(dict(start=first, end=last, path=relative,
+                                            started=orphan.stat().st_mtime, status="running"))
+    for attempt in outcome["attempts"]:
+        if attempt["status"] == "running":
+            prefix = (work / attempt["path"]).parent
+            latest = max((file.stat().st_mtime for file in prefix.iterdir()), default=attempt["started"])
+            attempt.update(status="interrupted", elapsed=max(0., latest - attempt["started"]),
+                           error="Invocation ended before verification; elapsed time is a lower bound")
     outcome.update(status="running", target=case.end)
     write_json(state, outcome)
     previous = initial.resolve()
@@ -150,7 +164,10 @@ def execute_locked(case, grid, table, work, solver, solver_hash, deadline):
         (folder / "HMF_in").write_text("".join(f"{k} = {v}\n" for k, v in options.items()))
         current = folder / "hmf.h5"
         started = time.time()
-        record = dict(start=position, end=endpoint, path=str(current.relative_to(work)), started=started)
+        record = dict(start=position, end=endpoint, path=str(current.relative_to(work)),
+                      started=started, status="running", elapsed=0.)
+        outcome["attempts"].append(record)
+        write_json(state, outcome)
         try:
             with (folder / "solver.log").open("w") as log:
                 subprocess.run([str(solver)], cwd=folder, stdout=log, stderr=subprocess.STDOUT,
@@ -165,12 +182,10 @@ def execute_locked(case, grid, table, work, solver, solver_hash, deadline):
             record["errors"] = validate_segment(current, grid, n_top, n_images, previous, position == 0)
         except (subprocess.SubprocessError, OSError, ValueError, AssertionError) as error:
             record.update(status="failed", error=str(error), elapsed=time.time() - started)
-            outcome["attempts"].append(record)
             outcome.update(status="paused" if isinstance(error, subprocess.TimeoutExpired) else "failed")
             write_json(state, outcome)
             return outcome
         record.update(status="verified", elapsed=time.time() - started, bytes=current.stat().st_size)
-        outcome["attempts"].append(record)
         outcome["segments"].append(record)
         write_json(state, outcome)
         previous = current.resolve()

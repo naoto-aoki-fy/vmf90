@@ -116,11 +116,13 @@ class RestartTest(unittest.TestCase):
         deadline = time.time() + 30
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            partial = Case("restart", "test", "grid", .1, 2, chunk=2, snapshot_interval=1)
-            longer = Case("restart", "test", "grid", .1, 4, chunk=2, snapshot_interval=1)
-            single = Case("single", "test", "grid", .1, 4, chunk=4, snapshot_interval=1)
+            table = seed_table("pilot", 1, 3, [grid], .001)
+            perturbation = dict(phase="pilot", epsilon=.001, seed=0, limit=3, snapshot_interval=1)
+            partial = Case("restart", "test", "grid", .1, 2, chunk=2, **perturbation)
+            longer = Case("restart", "test", "grid", .1, 4, chunk=2, **perturbation)
+            single = Case("single", "test", "grid", .1, 4, chunk=4, **perturbation)
             for case in (partial, longer, single):
-                state = execute(case, grid, None, root, solver, digest, deadline)
+                state = execute(case, grid, table, root, solver, digest, deadline)
                 self.assertEqual(state["status"], "complete", state)
             resumed, continuous = load_runs(root)
             self.assertEqual(len(resumed.status["attempts"]), 2)
@@ -130,7 +132,7 @@ class RestartTest(unittest.TestCase):
                 self.assertEqual(t1, t2)
                 np.testing.assert_array_equal(f1, f2)
             old_mtime = (resumed.path / resumed.status["segments"][0]["path"]).stat().st_mtime
-            state = execute(longer, grid, None, root, solver, digest, deadline)
+            state = execute(longer, grid, table, root, solver, digest, deadline)
             self.assertEqual(len(state["attempts"]), 2)
             self.assertEqual(old_mtime, (resumed.path / state["segments"][0]["path"]).stat().st_mtime)
 

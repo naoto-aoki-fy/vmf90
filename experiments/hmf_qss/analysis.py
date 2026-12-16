@@ -600,14 +600,6 @@ def analyze(raw, out, configs, pilot_only=False):
                                vector_rms=float(dv))
                           for x, base, lo, mid, hi, sd, ds, dv in zip(
                               t, baseline.m, *quantiles, data.std(axis=0, ddof=1), rms_scalar, rms_vector))
-            for instant in FIXED_TIMES:
-                points = [p for p in fixed if p["time"] == instant and p["name"] in by_name
-                          and by_name[p["name"]].meta["epsilon"] == epsilon]
-                if points:
-                    fixed_summary.append(dict(epsilon=epsilon, time=instant, n=len(points),
-                                              variance=np.var([p["M"] for p in points], ddof=1),
-                                              scalar_rms=np.sqrt(np.mean([p["difference"]**2 for p in points])),
-                                              vector_rms=np.sqrt(np.mean([p["vector_difference"]**2 for p in points]))))
             for threshold in THRESHOLDS:
                 times, occurred = zip(*[divergence(t, row[:len(t)], threshold) for row in scalar])
                 km.extend(dict(epsilon=epsilon, threshold=threshold, time=x, at_risk=n, events=d,
@@ -619,6 +611,30 @@ def analyze(raw, out, configs, pilot_only=False):
             group = [r for r in distances if r["threshold"] == threshold]
             fits[str(threshold)] = censored_fits([r["epsilon"] for r in group],
                                                 [r["tau"] for r in group], [r["event"] for r in group])
+        for instant in FIXED_TIMES:
+            points = {row["name"]: row for row in fixed if row["time"] == instant and row["name"] in by_name}
+            if not points:
+                continue
+            group = [run for run in main_runs if run.path.name in points]
+            arrays = [matched_matrix(group, {name: row[key] for name, row in points.items()})
+                      for key in ("M", "difference", "vector_difference")]
+            amplitudes, common, _ = arrays[0]
+            if len(common) < 2:
+                continue
+            index = rng.integers(0, len(common), size=(BOOTSTRAPS, len(common)))
+            estimates = []
+            for name, (_, _, matrix) in zip(("variance", "scalar_rms", "vector_rms"), arrays):
+                if name == "variance":
+                    value = matrix.var(axis=0, ddof=1)
+                    bootstrap = matrix[index].var(axis=1, ddof=1)
+                else:
+                    value = np.sqrt(np.mean(matrix**2, axis=0))
+                    bootstrap = np.sqrt(np.mean(matrix[index]**2, axis=1))
+                lo, hi = ci(bootstrap)
+                estimates.append({name: value, name+"_lo": lo, name+"_hi": hi})
+            for j, epsilon in enumerate(amplitudes):
+                fixed_summary.append(dict(epsilon=epsilon, time=instant, n=len(common),
+                                          **{k: v[j] for result in estimates for k, v in result.items()}))
         for window in windows:
             points = {p["name"]: p["mean"] for p in qss if (p["start"], p["end"]) == window}
             group = [r for r in main_runs if r.path.name in points]
@@ -654,9 +670,25 @@ def analyze(raw, out, configs, pilot_only=False):
         spectra.extend(dict(name=run.path.name, frequency=float(f), power=float(p))
                        for f, p in zip(frequency, power) if 0 < f <= .5)
 
+    modes_by_amplitude = {}
+    primary_points = {row["name"]: row for row in qss if (row["start"], row["end"]) == primary}
+    for run in runs:
+        if run.meta["role"] in ("mode", "main") and run.path.name in primary_points:
+            key = run.meta["limit"], run.meta["epsilon"]
+            modes_by_amplitude.setdefault(key, []).append(primary_points[run.path.name])
+    mode_comparison = []
+    for (limit, epsilon), group in sorted(modes_by_amplitude.items()):
+        if not any(key[0] != limit and key[1] == epsilon for key in modes_by_amplitude):
+            continue
+        values = [item["mean"] for item in group]
+        mode_comparison.append(dict(limit=limit, epsilon=epsilon, n=len(values),
+                                    mean=np.mean(values), sd=np.std(values, ddof=1) if len(values)>1 else None,
+                                    steady=sum(item["steady"] for item in group),
+                                    mean_temporal_sd=np.mean([item["temporal_sd"] for item in group])))
     tables = dict(runs=inventories, qss=qss, blocks=blocks, conservation=conservation, snapshots=snapshots,
                   fixed_samples=fixed, fixed_summary=fixed_summary, divergence=events, kaplan_meier=km,
-                  convergence=conv, spread=bootstrap_rows, numerical_screen=screen, spectra=spectra)
+                  convergence=conv, spread=bootstrap_rows, numerical_screen=screen, spectra=spectra,
+                  mode_comparison=mode_comparison)
     # Figures use the unrounded series. The aggregate time series is retained at unit intervals.
     csv_table(out / "trajectories.csv", [row for row in traces if abs(row["time"]-round(row["time"])) < 1e-8])
     for name, records in tables.items():
