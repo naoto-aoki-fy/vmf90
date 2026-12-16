@@ -370,7 +370,7 @@ def csv_table(path, records):
         return
     columns = list(dict.fromkeys(key for record in records for key in record))
     with path.open("w", newline="", encoding="utf-8") as table:
-        writer = csv.DictWriter(table, fieldnames=columns)
+        writer = csv.DictWriter(table, fieldnames=columns, lineterminator="\n")
         writer.writeheader()
         writer.writerows(records)
 
@@ -524,7 +524,7 @@ def representative_data(runs, out, primary):
         with (out / "phase_space.csv.gz").open("wb") as output:
             with gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as zipped:
                 with io.TextIOWrapper(zipped, encoding="utf-8", newline="") as table:
-                    writer = csv.DictWriter(table, fieldnames=list(records[0]))
+                    writer = csv.DictWriter(table, fieldnames=list(records[0]), lineterminator="\n")
                     writer.writeheader()
                     writer.writerows(records)
         csv_table(out / "momentum.csv", momentum)
