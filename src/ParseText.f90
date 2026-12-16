@@ -177,7 +177,7 @@ contains
        PTread_d = value
     else
        write(*,*) 'variable ',var_name,' not found in the file ',PTin%filename
-       stop
+       error stop 1
     end if
 
   end function PTread_d
@@ -252,7 +252,7 @@ contains
     PTread_i = value
     else
        write(*,*) 'variable ',var_name,' not found in the file ',PTin%filename
-       stop
+       error stop 1
     end if
 
   end function PTread_i
@@ -261,15 +261,21 @@ contains
   !!
   !! @param PTin A PTo variable.
   !! @param var_name The name to look up.
-  character*144 function PTread_s(PTin, var_name)
+  !! @param default Value to return when the parameter is absent.
+  !! @param full_value Read the entire value, excluding inline comments.
+  character*144 function PTread_s(PTin, var_name, default, full_value)
     type(PTo), intent(in) :: PTin
     character(len=*), intent(in) :: var_name
+    character(len=*), optional, intent(in) :: default
+    logical, optional, intent(in) :: full_value
 
-    integer :: i
+    integer :: i, last
     character(len=144) :: tempchar
     character(len=144) :: value
-    logical :: found
+    logical :: found, read_full
 
+    read_full = .false.
+    if (present(full_value)) read_full = full_value
     found = .false.
     do i=1,PTin%nlines
        if (index(PTin%elements(i),var_name).eq.1) then
@@ -280,7 +286,12 @@ contains
              tempchar = tempchar(len(trim(PTin%equalsign))+1:)
              read(tempchar,'(a)') value
              value = adjustl(value)
-             value = trim(value(1:index(value,' ')))
+             if (read_full) then
+                last = scan(value, trim(PTin%comment)//'!')
+             else
+                last = index(value, ' ')
+             end if
+             if (last > 0) value = value(:last-1)
              found = .true.
              exit
           end if
@@ -288,10 +299,12 @@ contains
     end do
 
     if (found) then
-    PTread_s = value
+       PTread_s = value
+    else if (present(default)) then
+       PTread_s = default
     else
        write(*,*) 'variable ',var_name,' not found in the file ',PTin%filename
-       stop
+       error stop 1
     end if
 
   end function PTread_s

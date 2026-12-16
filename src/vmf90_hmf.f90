@@ -18,7 +18,9 @@
 !> This program runs a Vlasov simulation of the Hamiltonian Mean-Field model, using
 !! the vmf90 code.
 program runHMF
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use HMF_module
+  use HMF_input, only: read_external_distribution, read_snapshot_distribution
   use ParseText
   use vmf90
   use h5md
@@ -39,6 +41,11 @@ program runHMF
   double precision :: norme
   double precision :: realtime
   character(len=32) :: IC
+  character(len=:), allocatable :: IC_file, IC_dataset, IC_normalization, step_text
+  double precision, allocatable :: initial_f(:,:)
+  double precision :: IC_mass_before, IC_mass_after, IC_time
+  integer :: IC_step, status
+  logical :: file_initial_condition
 
   integer(HID_T) :: file_ID
   type(h5md_t) :: mass_ID, energy_ID, int_ID, kin_ID, momentum_ID, Mx_ID, My_ID, I2_ID, I3_ID, pn_ID, hn_ID
@@ -46,6 +53,7 @@ program runHMF
   type(h5md_t) :: f_ID, rho_ID, phi_ID
 
   call h5open_f(h5_error)
+  if (h5_error < 0) error stop 'Cannot initialize HDF5'
 
   call PTparse(HCF,'HMF_in',7)
   Nx = PTread_i(HCF,'Nx')
@@ -60,20 +68,22 @@ program runHMF
   n_pmoments = PTread_i(HCF, 'n_pmoments')
   n_hmoments = PTread_i(HCF, 'n_hmoments')
 
+  file_initial_condition = IC == 'from_file' .or. IC == 'from_snapshot'
+  if (file_initial_condition) then
+     if (Nx < 2 .or. Nv < 2) error stop 'Nx and Nv must be at least 2'
+     if (.not. ieee_is_finite(vmax)) error stop 'vmax must be finite'
+     if (vmax <= 0.d0 .or. vmax > huge(vmax)/2) error stop 'vmax must yield a positive finite momentum range'
+     if (.not. ieee_is_finite(DT)) error stop 'DT must be finite'
+     if (n_steps < 1 .or. n_top < 0 .or. n_images < 0) error stop 'Invalid n_steps, n_top, or n_images'
+  end if
+
   call newHMF(H,Nx,Nv,vmax, Nedf=PTread_i(HCF,'Nedf'), model=PTread_s(HCF, 'model'), &
        Hfield=PTread_d(HCF,'Hfield'), n_pmoments=n_pmoments, n_hmoments=n_hmoments)
   H%V%DT = DT
-
-  call h5md_create_file(file_ID, 'hmf.h5', 'Pierre de Buyl <pdebuyl@ulb.ac.be>', 'vmf90_hmf', trim(vmf90_version()))
+  if (file_initial_condition .and. H%V%dv <= 0.d0) error stop 'Momentum grid spacing must be positive'
 
   call vmf90_info()
   write(*,*) 'Running HMF with ', Nx, 'x', Nv,  'points'
-
-  if (allocated(H%edf)) then
-     call h5md_write_par(file_ID, 'e_min', H%e_min)  
-     call h5md_write_par(file_ID, 'e_max', H%e_max)  
-     call h5md_write_par(file_ID, 'de', H%de)  
-  end if
 
 ! Handle initial condition
 
@@ -125,16 +135,57 @@ program runHMF
   else if (IC.eq.'squared_lorentzian') then
      call init_squared_lorentzian(H%V, PTread_d(HCF,'lorentz_gamma'), &
           epsilon=PTread_d(HCF,'lorentz_epsilon'))
-  else if (IC.eq.'from_file') then
-     !call load_data_from_h5(H%V,PTread_s(HCF,'IC_file'),trim(PTread_s(HCF,'IC_position')))
-     stop 'no reload allowed yet'
+  else if (file_initial_condition) then
+     IC_file = trim(PTread_s(HCF, 'IC_file', default='', full_value=.true.))
+     if (len(IC_file) == 0) error stop 'IC_file is required'
+     allocate(initial_f(Nx,Nv))
+     if (IC == 'from_file') then
+        IC_dataset = trim(PTread_s(HCF, 'IC_dataset', default='/f', full_value=.true.))
+        if (len(IC_dataset) == 0) error stop 'IC_dataset must be a nonempty HDF5 path'
+        IC_normalization = trim(PTread_s(HCF, 'IC_normalization', default='auto', full_value=.true.))
+        call read_external_distribution(IC_file, IC_dataset, initial_f)
+     else
+        IC_dataset = '/fields/f/value'
+        IC_normalization = trim(PTread_s(HCF, 'IC_normalization', default='none', full_value=.true.))
+        step_text = trim(PTread_s(HCF, 'IC_step', default='', full_value=.true.))
+        if (len(step_text) == 0 .or. verify(step_text, '+-0123456789') /= 0) then
+           error stop 'IC_step must be -1 or a nonnegative integer'
+        end if
+        read(step_text, *, iostat=status) IC_step
+        if (status /= 0) error stop 'IC_step must be -1 or a nonnegative integer'
+        if (IC_step < -1) error stop 'IC_step must be -1 or a nonnegative integer'
+        call read_snapshot_distribution(IC_file, H%V, IC_step, IC_time, initial_f)
+     end if
+     call init_from_array(H%V, initial_f, IC_normalization, IC_mass_before, IC_mass_after, &
+          allow_negative=IC == 'from_snapshot')
+     deallocate(initial_f)
   else
-     stop 'unknown IC'
+     error stop 'Unknown IC'
   end if
 
   call PTkill(HCF)
 
+  ! File-based initialization protects existing output paths, including aliases of the input.
+  call h5md_create_file(file_ID, 'hmf.h5', 'Pierre de Buyl <pdebuyl@ulb.ac.be>', 'vmf90_hmf', &
+       trim(vmf90_version()), exclusive=file_initial_condition)
   call write_grid_info(file_ID, H%V, 'HMF')
+  if (allocated(H%edf)) then
+     call h5md_write_par(file_ID, 'e_min', H%e_min)
+     call h5md_write_par(file_ID, 'e_max', H%e_max)
+     call h5md_write_par(file_ID, 'de', H%de)
+  end if
+  if (file_initial_condition) then
+     call h5md_write_par(file_ID, 'IC_source', trim(IC))
+     call h5md_write_par(file_ID, 'IC_file', IC_file)
+     call h5md_write_par(file_ID, 'IC_dataset', IC_dataset)
+     call h5md_write_par(file_ID, 'IC_normalization', IC_normalization)
+     call h5md_write_par(file_ID, 'IC_mass_before', IC_mass_before)
+     call h5md_write_par(file_ID, 'IC_mass_after', IC_mass_after)
+     if (IC == 'from_snapshot') then
+        call h5md_write_par(file_ID, 'IC_step', IC_step)
+        call h5md_write_par(file_ID, 'IC_time', IC_time)
+     end if
+  end if
 
 ! fin de la condition initiale
 
@@ -204,12 +255,28 @@ program runHMF
 ! End of the simulation loop
 !
 
+  call h5md_close_ID(mass_ID)
+  call h5md_close_ID(energy_ID)
+  call h5md_close_ID(int_ID)
+  call h5md_close_ID(kin_ID)
+  call h5md_close_ID(momentum_ID)
+  call h5md_close_ID(Mx_ID)
+  call h5md_close_ID(My_ID)
+  call h5md_close_ID(I2_ID)
+  call h5md_close_ID(I3_ID)
+  if (allocated(H%edf)) call h5md_close_ID(edf_ID)
+  if (allocated(H%pn)) call h5md_close_ID(pn_ID)
+  if (allocated(H%hn)) call h5md_close_ID(hn_ID)
+  call h5md_close_ID(f_ID)
+  call h5md_close_ID(rho_ID)
+  call h5md_close_ID(phi_ID)
+  call h5fclose_f(file_ID, h5_error)
+  if (h5_error < 0) error stop 'Cannot close hmf.h5'
   call h5close_f(h5_error)
 
 contains
 
   subroutine begin_h5md
-    integer :: i
     call h5md_create_obs(file_ID, 'mass', mass_ID, H%V%masse)
     call h5md_create_obs(file_ID, 'energy', energy_ID, H%V%energie, link_from='mass')
     call h5md_create_obs(file_ID, 'en_int', int_ID, H%V%en_int, link_from='mass')
@@ -219,7 +286,7 @@ contains
     call h5md_create_obs(file_ID, 'My', My_ID, H%My, link_from='mass')
     call h5md_create_obs(file_ID, 'I2', I2_ID, H%I2, link_from='mass')
     call h5md_create_obs(file_ID, 'I3', I3_ID, H%I3, link_from='mass')
-    call h5md_create_obs(file_ID, 'edf', edf_ID, H%edf)
+    if (allocated(H%edf)) call h5md_create_obs(file_ID, 'edf', edf_ID, H%edf)
     if (allocated(H%pn)) then
        call h5md_create_obs(file_ID, 'pn', pn_ID, H%pn, link_from='mass')
     end if

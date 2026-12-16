@@ -32,10 +32,13 @@
 !!
 
 module Vlasov_module
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  use, intrinsic :: iso_fortran_env, only: error_unit
   use spline_module
   use HDF5
   use h5md
   implicit none
+  private :: ieee_is_finite, error_unit
 
   !> Value of Pi computed via N[Pi,35] in Mathematica
   double precision, parameter :: PI = 3.1415926535897932384626433832795029d0
@@ -121,6 +124,54 @@ module Vlasov_module
       end if      
 
     end subroutine new
+
+    !> Set the physical grid values and reconstruct the periodic endpoint.
+    subroutine init_from_array(this, f, normalization, mass_before, mass_after, allow_negative)
+      type(grid), intent(inout) :: this
+      double precision, intent(in) :: f(:,:)
+      character(len=*), intent(in) :: normalization
+      double precision, optional, intent(out) :: mass_before, mass_after
+      logical, optional, intent(in) :: allow_negative
+      double precision, parameter :: mass_tolerance = 1.d-10
+      double precision :: mass, normalized_mass
+      logical :: negative_ok
+
+      if (any(shape(f) /= [this%Nx, this%Nv])) error stop 'Initial distribution has the wrong grid size'
+      if (.not. all(ieee_is_finite(f))) error stop 'Initial distribution contains NaN or Inf'
+
+      negative_ok = .false.
+      if (present(allow_negative)) negative_ok = allow_negative
+      if (any(f < 0.d0)) then
+         if (.not. negative_ok) error stop 'Initial distribution contains negative values'
+         write(error_unit, '(a)') 'Warning: initial distribution contains negative values'
+      end if
+
+      mass = sum(f)*this%dx*this%dv
+      if (.not. ieee_is_finite(mass)) error stop 'Initial distribution mass is not finite'
+      if (mass <= 0.d0) error stop 'Initial distribution mass must be positive'
+      normalized_mass = mass
+
+      select case (normalization)
+      case ('auto')
+         this%f(1:this%Nx,:) = f/mass
+         if (.not. all(ieee_is_finite(this%f(1:this%Nx,:)))) error stop 'Normalized distribution contains NaN or Inf'
+         normalized_mass = sum(this%f(1:this%Nx,:))*this%dx*this%dv
+         if (.not. ieee_is_finite(normalized_mass)) error stop 'Normalized distribution mass is not finite'
+         if (normalized_mass <= 0.d0) error stop 'Normalized distribution mass must be positive'
+      case ('check', 'none')
+         if (abs(mass - 1.d0) > mass_tolerance) then
+            if (normalization == 'check') error stop 'Initial distribution mass differs from 1 by more than 1e-10'
+            write(error_unit, '(a,es24.16)') 'Warning: initial distribution mass differs from 1: ', mass
+         end if
+         this%f(1:this%Nx,:) = f
+      case default
+         error stop 'IC_normalization must be auto, check, or none'
+      end select
+
+      if (this%is_periodic) this%f(this%Nx+1,:) = this%f(1,:)
+      if (present(mass_before)) mass_before = mass
+      if (present(mass_after)) mass_after = normalized_mass
+    end subroutine init_from_array
 
     !> Sets the timestep for the grid.
     !! @param this A type(grid) variable.

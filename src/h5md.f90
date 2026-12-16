@@ -165,17 +165,27 @@ contains
   !! @param file_id the returned hdf5 location of the file.
   !! @param filename name of the file.
   !! @param creator name that appears in the 'creator' global attribute.
-  subroutine h5md_create_file(file_id, filename, author, creator, creator_version)
+  !! @param exclusive Fail if the output path already exists.
+  subroutine h5md_create_file(file_id, filename, author, creator, creator_version, exclusive)
     integer(HID_T), intent(out) :: file_id
     character(len=*), intent(in) :: filename, author, creator, creator_version
+    logical, optional, intent(in) :: exclusive
 
     integer :: h5md_version(2), creation_time, val(8)
     integer(HID_T) :: h5_g_id, g_id
     integer(HID_T) :: a_type, a_space, a_id
     integer(SIZE_T) :: a_size(1)
-    integer :: months(12), i
+    integer :: months(12), i, access_mode
 
-    call h5fcreate_f(filename, H5F_ACC_TRUNC_F, file_id, h5_error)
+    access_mode = H5F_ACC_TRUNC_F
+    if (present(exclusive)) then
+       if (exclusive) access_mode = H5F_ACC_EXCL_F
+    end if
+    call h5fcreate_f(filename, access_mode, file_id, h5_error)
+    if (h5_error < 0) then
+       if (access_mode == H5F_ACC_EXCL_F) error stop 'Cannot create output file. Use an unused output path.'
+       error stop 'Cannot create output HDF5 file'
+    end if
 
     call h5gcreate_f(file_id, 'h5md', h5_g_id, h5_error)
 
@@ -2216,12 +2226,14 @@ contains
 
     integer(HID_T) :: par_d, par_s
     integer(HSIZE_T) :: dims(1)
+    dims = 1
     call h5screate_f(H5S_SCALAR_F, par_s, h5_error)
 
     call h5dcreate_f(file_id, 'parameters/'//name, H5T_NATIVE_INTEGER, par_s, par_d, h5_error)
 
     call h5dwrite_f(par_d, H5T_NATIVE_INTEGER, data, dims, h5_error)
 
+    call h5dclose_f(par_d, h5_error)
     call h5sclose_f(par_s, h5_error)
 
        
@@ -2265,6 +2277,7 @@ contains
     integer(HSIZE_T) :: dims(1)
     integer(SIZE_T) :: a_size(1)
     integer(HID_T) :: a_type
+    dims = 1
     a_size(1) = len(data)
     call h5tcopy_f(H5T_NATIVE_CHARACTER, a_type, h5_error)
     call h5tset_size_f(a_type, a_size(1), h5_error)
@@ -2274,7 +2287,9 @@ contains
 
     call h5dwrite_f(par_d, a_type, data, dims, h5_error)
 
+    call h5dclose_f(par_d, h5_error)
     call h5sclose_f(par_s, h5_error)
+    call h5tclose_f(a_type, h5_error)
 
        
   end subroutine h5md_write_par_cs
@@ -2315,12 +2330,14 @@ contains
 
     integer(HID_T) :: par_d, par_s
     integer(HSIZE_T) :: dims(1)
+    dims = 1
     call h5screate_f(H5S_SCALAR_F, par_s, h5_error)
 
     call h5dcreate_f(file_id, 'parameters/'//name, H5T_NATIVE_DOUBLE, par_s, par_d, h5_error)
 
     call h5dwrite_f(par_d, H5T_NATIVE_DOUBLE, data, dims, h5_error)
 
+    call h5dclose_f(par_d, h5_error)
     call h5sclose_f(par_s, h5_error)
 
        

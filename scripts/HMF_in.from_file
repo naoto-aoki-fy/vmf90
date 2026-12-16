@@ -1,0 +1,17 @@
+model = HMF
+Nx = 256
+Nv = 512
+vmax = 2.5
+DT = 0.05
+n_steps = 2
+n_top = 20
+n_images = 10
+Nedf = 0
+Hfield = 0
+n_pmoments = 0
+n_hmoments = 0
+
+IC = from_file
+IC_file = initial.h5
+IC_dataset = /f
+IC_normalization = auto

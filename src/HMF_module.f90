@@ -41,8 +41,8 @@ module HMF_module
      double precision :: Mx
      !> The y component of the magnetization.
      double precision :: My
-     !> The height of the waterbag.
-     double precision :: f0
+     !> The height of the waterbag. Zero disables the waterbag entropy calculation.
+     double precision :: f0 = 0.d0
      !> The energy distribution function.
      double precision, allocatable :: edf(:)
      !> Minimum for the energy DF.
