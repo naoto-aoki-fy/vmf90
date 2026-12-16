@@ -7,10 +7,10 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from .analysis import (baseline_for, coarse_frame, kde, load_runs, moving_rms,
-                       deviations)
+from .analysis import (baseline_for, coarse_frame, complete_main_ensemble, deviations,
+                       kde, load_runs, moving_rms)
 from .initial import Reference
-from .run import HERE, read_json
+from .run import HERE, INTERVAL, read_json
 
 COLORS = ("#2166ac", "#d6604d", "#137b62", "#8c4da4", "#926100", "#34495e")
 
@@ -160,7 +160,7 @@ def initial_figure(out, run):
 def baseline_figure(out, runs):
     fig = Figure("Baseline relaxation and numerical conservation", 1050, 568)
     total = max(run.end for run in runs)
-    main = max(runs, key=lambda run: run.end)
+    main = runs[0]
     ax = Axis(fig, (75, 88, 760, 166), (0, total), (0, 1), "Time", "|M|", "Unperturbed runs")
     for run, color in zip(runs, COLORS):
         ax.line(run.t, run.m, color, 1.15, .88)
@@ -193,10 +193,11 @@ def amplitude_figure(out, runs, trials, end):
                   f"ε = {e:.1g}   ·   {len(trials[e])} seeds")
         reference = baseline_for(trials[e][0], runs)
         time = reference.t[reference.t <= end]
+        drawn = np.unique(np.r_[np.arange(min(100, len(time))), np.arange(100, len(time), 5), len(time)-1])
         values = []
         for r in trials[e]:
             m = r.m[:len(time)]
-            ax.line(time, m, COLORS[0], .7, .23)
+            ax.line(time[drawn], m[drawn], COLORS[0], .7, .23)
             values.append(m)
         m = np.stack(values)
         ax.band(time, *np.percentile(m, [10, 90], axis=0), COLORS[0], .21)
@@ -204,6 +205,35 @@ def amplitude_figure(out, runs, trials, end):
         ax.line(time, reference.m[:len(time)], "#253749", 1.1, .75)
     fig.text(74, 713, "Blue median and 10th–90th percentiles. Dark line is the matched unperturbed baseline.", size=11)
     fig.save(out / "03_ensemble.svg")
+
+
+def long_trajectory_figure(out, runs, ensemble, primary):
+    groups = {}
+    for run in ensemble:
+        if run.end > primary[1]:
+            groups.setdefault(run.meta["epsilon"], []).append(run)
+    if not groups:
+        return
+    fig = Figure("Long-time evolution of selected paired seeds", 1000, 58+220*len(groups))
+    for index, (epsilon, group) in enumerate(sorted(groups.items(), reverse=True)):
+        baseline = baseline_for(group[0], runs)
+        horizon = min(baseline.end, *(run.end for run in group))
+        if horizon <= primary[1]:
+            continue
+        indices = slice(round(primary[0] / INTERVAL), round(horizon / INTERVAL) + 1)
+        t, reference = baseline.t[indices], baseline.m[indices]
+        values = [run.m[indices] for run in group]
+        upper = max(float(reference.max()), *(float(value.max()) for value in values))
+        axis = Axis(fig, (78, 94+220*index, 686, 137), (primary[0], horizon), (0, 1.1*upper),
+                    "Time", "|M|", f"ε = {epsilon:.3g}")
+        axis.line([primary[1], primary[1]], [0, 1.1*upper], "#8595a1", 1.)
+        axis.line(t, reference, "#253749", 1.2)
+        for value, color in zip(values, COLORS):
+            axis.line(t, value, color, 1.2)
+        fig.legend(789, 114+220*index,
+                   ["Unperturbed baseline", *[f"Seed {run.meta['seed']}" for run in group]],
+                   ("#253749", *COLORS))
+    fig.save(out / "08b_long_time.svg")
 
 
 def distribution_figure(out, summary, trials, window):
@@ -360,9 +390,8 @@ def convergence_figure(out, pairs, screens, primary):
     fig.save(out / "07_convergence.svg")
 
 
-def phase_figure(out, runs, primary, end):
+def phase_figure(out, runs, main, primary, end):
     base = [r for r in runs if r.meta["role"] == "main_baseline" and r.end >= end]
-    main = [r for r in runs if r.meta["role"] == "main" and r.end >= end]
     if not base or not main:
         return
     base = max(base, key=lambda r: r.end)
@@ -437,9 +466,9 @@ def plot(raw, results, configs):
     primary = settings["qss_start"], settings["end"]
     end = settings["end"]
     trials = {}
-    for run in runs:
-        if run.meta["role"] == "main" and run.end >= end:
-            trials.setdefault(run.meta["epsilon"], []).append(run)
+    ensemble = complete_main_ensemble(runs, settings)
+    for run in ensemble:
+        trials.setdefault(run.meta["epsilon"], []).append(run)
     if not trials:
         raise ValueError("Main ensemble is missing")
 
@@ -451,12 +480,16 @@ def plot(raw, results, configs):
             return [{**row, **{key: float(row[key]) if row[key] else None for key in numeric},
                      **{key: row[key] == "True" for key in binary}} for row in csv.DictReader(data)]
 
-    baselines = sorted([r for r in runs if r.meta["role"] == "pilot_baseline"], key=lambda r: r.path.name)
-    main_baseline = [r for r in runs if r.meta["role"] == "main_baseline"]
-    selected = sorted(baselines, key=lambda r: (r.meta["grid"] == "wide", r.meta["dt"] != .1))
+    baseline_keys = ((settings["grid"], settings["dt"]), ("fine", settings["dt"]), ("coarse", .1),
+                     ("medium", .1), ("fine", .025), ("medium", .025))
+    selected = []
+    for grid, dt in dict.fromkeys(baseline_keys):
+        matches = [r for r in runs if not r.meta["epsilon"] and r.meta["grid"] == grid and r.meta["dt"] == dt]
+        if matches:
+            selected.append(max(matches, key=lambda run: (run.end, run.meta["role"] == "main_baseline")))
     highest = max(trials)
     initial_figure(out, trials[highest][0])
-    baseline_figure(out, [*main_baseline, *selected][:len(COLORS)])
+    baseline_figure(out, selected)
     amplitude_figure(out, runs, trials, end)
     qss = table("qss", ("start", "end", "mean"), ("steady",))
     distribution_figure(out, qss, trials, primary)
@@ -470,7 +503,8 @@ def plot(raw, results, configs):
     convergence_figure(out, table("convergence", ("start", "end", "epsilon", "baseline_mean_difference",
                                                  "response_difference")),
                        table("numerical_screen", ("start", "end", "epsilon", "ratio")), primary)
-    phase_figure(out, runs, primary, end)
+    phase_figure(out, runs, ensemble, primary, end)
+    long_trajectory_figure(out, runs, ensemble, primary)
     modality_figure(out, inference, primary)
 
 

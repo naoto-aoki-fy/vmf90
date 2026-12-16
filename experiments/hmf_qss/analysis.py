@@ -450,6 +450,17 @@ def matched_matrix(group, values):
     return amplitudes, common, np.array([[observations[s, a] for a in amplitudes] for s in common])
 
 
+def complete_main_ensemble(runs, config):
+    """Keep seeds that reached the analysis horizon at every planned amplitude."""
+    eligible = [run for run in runs if run.meta["role"] == "main" and run.end >= config["end"]]
+    amplitudes_by_seed = {}
+    for run in eligible:
+        amplitudes_by_seed.setdefault(run.meta["seed"], set()).add(run.meta["epsilon"])
+    amplitudes = set(config["amplitudes"])
+    common = {seed for seed, available in amplitudes_by_seed.items() if amplitudes <= available}
+    return [run for run in eligible if run.meta["seed"] in common and run.meta["epsilon"] in amplitudes]
+
+
 def numerical_screen(records, sd_rows, start, end):
     result = []
     for stats in sd_rows:
@@ -480,9 +491,8 @@ def coarse_frame(run, frame):
     return summed / np.maximum(1, count), theta_edges, p_edges
 
 
-def representative_data(runs, out, primary):
+def representative_data(runs, out, primary, main):
     records, momentum, structure, fields = [], [], [], {}
-    main = [r for r in runs if r.meta["role"] == "main" and r.end >= primary[1]]
     epsilon = max((r.meta["epsilon"] for r in main), default=0.)
     high_amplitude = sorted([r for r in main if r.meta["epsilon"] == epsilon],
                             key=lambda r: window_stats(r.t, r.m, *primary)["mean"])
@@ -580,14 +590,16 @@ def analyze(raw, out, configs, pilot_only=False):
     first = min(record["started"] for record in segment_records)
     last = max(record["started"] + record["elapsed"] for record in segment_records)
     conv = convergence(runs, windows)
-    main_runs = [r for r in runs if r.meta["role"] == "main" and r.end >= main["end"]]
+    main_runs = [] if pilot_only else complete_main_ensemble(runs, main)
     by_name = {r.path.name: r for r in main_runs}
     summary = dict(cases=len(runs), completed=sum(r.status["status"] == "complete" for r in runs),
                    verified_segments=sum(len(r.status["segments"]) for r in runs),
                    attempts=len(segment_records), solver_windows_seconds=last-first,
                    sum_elapsed_seconds=sum(x["elapsed_seconds"] for x in inventories),
                    first_solver_start=first, last_solver_end=last, primary_window=list(primary),
-                   solver_sha256=sorted({r.settings["solver_sha256"] for r in runs}))
+                   solver_sha256=sorted({r.settings["solver_sha256"] for r in runs}),
+                   main_verified_through_horizon=sum(r.meta["role"] == "main" and r.end >= main["end"]
+                                                      for r in runs) if not pilot_only else 0)
     bootstrap_rows, fixed_summary, km, traces, distances, spectra = [], [], [], [], [], []
     fits, modes, scale, screen = {}, {}, {}, []
     if main_runs:
@@ -680,7 +692,7 @@ def analyze(raw, out, configs, pilot_only=False):
     modes_by_amplitude = {}
     primary_points = {row["name"]: row for row in qss if (row["start"], row["end"]) == primary}
     for run in runs:
-        if run.meta["role"] in ("mode", "main") and run.path.name in primary_points:
+        if (run.meta["role"] == "mode" or run.path.name in by_name) and run.path.name in primary_points:
             key = run.meta["limit"], run.meta["epsilon"]
             modes_by_amplitude.setdefault(key, []).append(primary_points[run.path.name])
     mode_comparison = []
@@ -705,7 +717,7 @@ def analyze(raw, out, configs, pilot_only=False):
     write_json(out / "execution.json", segment_records)
     write_json(out / "inference.json", dict(scaling=scale, modality=modes, divergence_fits=fits))
     if not pilot_only:
-        representative_data(runs, out, primary)
+        representative_data(runs, out, primary, main_runs)
     return runs, tables, traces
 
 

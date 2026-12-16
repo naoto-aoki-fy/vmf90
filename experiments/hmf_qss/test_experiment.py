@@ -4,13 +4,14 @@ import hashlib
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 
 import h5py
 import numpy as np
 
-from .analysis import (censored_fits, divergence, gaussian_mixtures, kaplan_meier, modality,
-                       scale_fit, sd_summary, window_stats, load_runs)
+from .analysis import (censored_fits, complete_main_ensemble, divergence, gaussian_mixtures,
+                       kaplan_meier, load_runs, modality, scale_fit, sd_summary, window_stats)
 from .initial import Grid, Reference, TARGETS, make_initial, seed_table, stream
 from .run import Case, HERE, budget_clock, execute, write_json
 
@@ -63,6 +64,15 @@ class InitialTest(unittest.TestCase):
 
 
 class StatisticTest(unittest.TestCase):
+    def test_main_summary_requires_complete_amplitude_pairs(self):
+        def trial(seed, epsilon, end, role="main"):
+            return SimpleNamespace(meta=dict(seed=seed, epsilon=epsilon, role=role), end=end)
+
+        pair = [trial(0, .05, 600), trial(0, .001, 1200)]
+        other = [trial(1, .05, 600), trial(1, .001, 500), trial(2, .001, 600),
+                 trial(2, .05, 600, "resolution")]
+        self.assertEqual(complete_main_ensemble(pair + other, dict(end=600, amplitudes=[.05, .001])), pair)
+
     def test_window_fit_and_first_persistent_crossing(self):
         t = .2*np.arange(501)
         constant = window_stats(t, np.full_like(t, .23), 20, 80)
