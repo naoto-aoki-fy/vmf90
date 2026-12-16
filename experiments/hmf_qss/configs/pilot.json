@@ -52,6 +52,14 @@
     [
       "fine",
       0.05
+    ],
+    [
+      "medium",
+      0.025
+    ],
+    [
+      "fine",
+      0.025
     ]
   ],
   "dt": 0.1,
@@ -81,10 +89,15 @@
     [
       "fine",
       0.05
+    ],
+    [
+      "medium",
+      0.025
     ]
   ],
   "extended_baselines": {
     "pilot-base-medium-0.1": 600,
-    "pilot-base-medium-0.05": 600
+    "pilot-base-medium-0.05": 600,
+    "pilot-base-medium-0.025": 600
   }
 }

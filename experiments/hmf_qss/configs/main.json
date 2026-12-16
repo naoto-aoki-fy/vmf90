@@ -1,0 +1,48 @@
+{
+  "grid": "medium",
+  "grids": {
+    "coarse": [
+      160,
+      233,
+      4
+    ],
+    "medium": [
+      320,
+      465,
+      4
+    ],
+    "fine": [
+      640,
+      929,
+      4
+    ],
+    "wide": [
+      320,
+      581,
+      5
+    ],
+    "finewide": [
+      640,
+      1161,
+      5
+    ]
+  },
+  "dt": 0.05,
+  "end": 600,
+  "qss_start": 200,
+  "count": 48,
+  "amplitudes": [
+    0.05,
+    0.005743491774985176,
+    0.0006597539553864474,
+    7.578582832551986e-05,
+    8.705505632961249e-06,
+    1e-06
+  ],
+  "chunk": 100,
+  "snapshot_interval": 50,
+  "deadline_seconds": 21600,
+  "seed_extension_ceiling": 64,
+  "pilot_energy_bound": 0.001,
+  "pilot_baseline_grid_tolerance": 0.005
+}
