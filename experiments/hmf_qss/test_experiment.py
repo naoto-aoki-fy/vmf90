@@ -12,7 +12,7 @@ import numpy as np
 from .analysis import (censored_fits, divergence, gaussian_mixtures, kaplan_meier, modality,
                        scale_fit, sd_summary, window_stats, load_runs)
 from .initial import Grid, Reference, TARGETS, make_initial, seed_table, stream
-from .run import Case, HERE, execute
+from .run import Case, HERE, budget_clock, execute, write_json
 
 
 class InitialTest(unittest.TestCase):
@@ -108,6 +108,16 @@ class StatisticTest(unittest.TestCase):
 
 
 class RestartTest(unittest.TestCase):
+    def test_paused_time_is_excluded_from_budget_on_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "budget.json"
+            write_json(path, {"start": 1000., "main": 2500., "paused_at": 3000.})
+            clock = budget_clock(path, "main", 9000.)
+            self.assertEqual(clock["start"], 7000.)
+            self.assertEqual(clock["main"], 8500.)
+            self.assertEqual(clock["pauses"], [{"start": 3000., "end": 9000.}])
+            self.assertEqual(clock, budget_clock(path, "main", 9100.))
+
     def test_resume_during_run_matches_single_invocation(self):
         solver = (HERE.parent.parent / "build/vmf90_hmf").resolve()
         self.assertTrue(solver.is_file(), "Build the HMF solver with make hmf")

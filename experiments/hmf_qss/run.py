@@ -260,6 +260,20 @@ def prepare_pilot(config):
     return {"pilot-6": seeds}
 
 
+def budget_clock(path, phase, now):
+    budget = read_json(path) if path.exists() else {"start": now}
+    paused_at = budget.pop("paused_at", None)
+    if paused_at is not None:
+        idle = max(0., now - paused_at)
+        for key in ("start", "pilot", "main", "followup"):
+            if key in budget:
+                budget[key] += idle
+        budget.setdefault("pauses", []).append({"start": paused_at, "end": now})
+    budget.setdefault(phase, now)
+    write_json(path, budget)
+    return budget
+
+
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", choices=["pilot", "main", "followup"])
@@ -288,13 +302,7 @@ def cli():
     if args.end is not None:
         cases = [Case(**{**asdict(case), "end": min(args.end, case.end)}) for case in cases]
     args.raw.mkdir(parents=True, exist_ok=True)
-    start_file = args.raw / "budget.json"
-    if not start_file.exists():
-        write_json(start_file, {"start": time.time()})
-    budget = read_json(start_file)
-    if args.plan not in budget:
-        budget[args.plan] = time.time()
-        write_json(start_file, budget)
+    budget = budget_clock(args.raw / "budget.json", args.plan, time.time())
     durations = {"pilot": 5400, "main": 16200, "followup": 5400}
     deadline = min(budget["start"] + config["deadline_seconds"],
                    budget[args.plan] + durations[args.plan], time.time() + (args.seconds or 28800))

@@ -202,9 +202,12 @@ def censored_fits(epsilon, observed, event):
     log_time = np.log(observed)
     output = {"events": int(event.sum()), "censored": int((~event).sum())}
     for model in ("logarithmic", "power"):
+        # The logarithmic-model slope has units of time, while gamma is dimensionless.
+        slope_limit = 100*observed.max() if model == "logarithmic" else 30.
+
         def loss(parameters):
             intercept, slope, scatter = parameters
-            if not -15 < scatter < 5 or not -25 < intercept < 30 or abs(slope) > 30:
+            if not -15 < scatter < 5 or not -25 < intercept < 30 or abs(slope) > slope_limit:
                 return 1e100
             sigma = np.exp(scatter)
             if model == "logarithmic":
@@ -484,11 +487,14 @@ def representative_data(runs, out, primary):
     high_amplitude = sorted([r for r in main if r.meta["epsilon"] == epsilon],
                             key=lambda r: window_stats(r.t, r.m, *primary)["mean"])
     extremes = {high_amplitude[0].path.name, high_amplitude[-1].path.name} if high_amplitude else set()
+    extreme_patterns = {(r.meta["seed"], r.meta["epsilon"]) for r in high_amplitude if r.path.name in extremes}
     for run in runs:
         endpoints = {0, 300, 600, 800, 1200, run.end}
-        if run.meta["role"] not in ("main_baseline", "resolution", "long", "mode") and run.path.name not in extremes:
+        if (run.meta["role"] not in ("main_baseline", "resolution", "long", "mode")
+                and run.path.name not in extremes and run.end <= primary[1]):
             continue
-        if run.meta["role"] == "resolution" and run.meta["seed"] > 1:
+        if (run.meta["role"] == "resolution" and run.meta["seed"] > 1 and
+                (run.meta["seed"], run.meta["epsilon"]) not in extreme_patterns):
             continue
         # Fixed representative runs can have more than one stored endpoint.
         for t, frame in run.snapshots():
@@ -659,7 +665,8 @@ def analyze(raw, out, configs, pilot_only=False):
         summary.update(main_cases=len(main_runs), main_amplitudes=amplitudes, common_seeds=common)
 
     for run in runs:
-        if run.meta["role"] not in ("main_baseline", "resolution", "long", "mode") or run.end < primary[1]:
+        representative = run.meta["role"] in ("main_baseline", "resolution", "long", "mode") or run.end > primary[1]
+        if not representative or run.end < primary[1]:
             continue
         mask = (run.t >= primary[0]) & (run.t <= primary[1])
         value = run.m[mask]
