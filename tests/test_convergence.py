@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import shutil
 import tempfile
+from threading import Barrier, Event, Lock
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
@@ -19,6 +20,7 @@ from run_wbic import observations, set_waterbag, wbic_half_widths
 
 
 BASE = ["--dt", ".05", "--n-theta", "16", "--n-p", "17", "--p-max", "4"]
+SWEEP = ["--dt", ".1,.05,.025,.0125", *BASE[2:]]
 MIXED = [
     "--dt-geometric", ".1", ".0125", ".5",
     "--n-theta-geometric", "80", "320", "2",
@@ -83,7 +85,7 @@ class RunConvergenceTest(unittest.TestCase):
                 stderr = io.StringIO()
                 with (patch.object(run, "evolve") as evolve, contextlib.redirect_stderr(stderr),
                       self.assertRaises(SystemExit)):
-                    run.main([*arguments, "--output", str(target)])
+                    run.main([*arguments, "--output", str(target), "--jobs", "4"])
                 evolve.assert_not_called()
                 self.assertIn(expected, stderr.getvalue())
                 self.assertFalse(target.exists())
@@ -113,6 +115,160 @@ class RunConvergenceTest(unittest.TestCase):
                     np.testing.assert_array_equal(saved["f"], sim.get_f())
                     for name, expected in zip(("theta", "p"), sim.grid()):
                         np.testing.assert_array_equal(saved[name], expected)
+
+    def test_parallel_output_matches_sequential_in_job_order(self):
+        evolve = run.evolve
+        first_two = Barrier(2, timeout=5)
+        third_started = Event()
+        lock = Lock()
+        active = peak = 0
+
+        def coordinated_evolve(condition, prepared, args, on_step):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if condition.dt in (.0125, .1):
+                    first_two.wait()
+                if condition.dt == .0125:
+                    self.assertTrue(third_started.wait(timeout=5))
+                if condition.dt == .05:
+                    third_started.set()
+                return evolve(condition, prepared, args, on_step)
+            finally:
+                with lock:
+                    active -= 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            sequential = Path(directory) / "sequential"
+            parallel = Path(directory) / "parallel"
+            with (patch.object(run, "ThreadPoolExecutor") as executor,
+                  contextlib.redirect_stderr(io.StringIO()) as sequential_log):
+                run.main([*SWEEP, "--output", str(sequential), "--t-eval", ".1"])
+            executor.assert_not_called()
+            with (patch.object(run, "evolve", side_effect=coordinated_evolve),
+                  contextlib.redirect_stderr(io.StringIO()) as parallel_log):
+                run.main([*SWEEP, "--output", str(parallel), "--t-eval", ".1", "-j", "2"])
+
+            self.assertEqual(peak, 2)
+            self.assertIn("Running 4 jobs with 1 worker", sequential_log.getvalue())
+            logs = parallel_log.getvalue().splitlines()
+            self.assertEqual(logs[0], "Running 4 jobs with 2 workers")
+            done = [line for line in logs if line.startswith("[DONE]")]
+            self.assertEqual(len(done), 4)
+            self.assertRegex(done[0], r"^\[DONE\] job=2/4 completed=1/4 .* file=condition_0002\.npz$")
+            for count, line in enumerate(done, 1):
+                self.assertIn(f"completed={count}/4", line)
+            self.assertRegex(logs[-1], r"^Completed 4/4 jobs in \d+\.\d+s$")
+
+            filenames = [f"condition_{index:04d}.npz" for index in range(1, 5)]
+            self.assertEqual(sorted(path.name for path in parallel.glob("*.npz")), filenames)
+            self.assertEqual(sorted(path.name for path in sequential.glob("*.npz")), filenames)
+            self.assertEqual([row["file"] for row in read_tsv(parallel / run.MANIFEST)], filenames)
+            self.assertEqual((parallel / run.MANIFEST).read_bytes(), (sequential / run.MANIFEST).read_bytes())
+            for filename in filenames:
+                with (np.load(sequential / filename, allow_pickle=False) as expected,
+                      np.load(parallel / filename, allow_pickle=False) as actual):
+                    self.assertEqual(actual.files, expected.files)
+                    for field in actual.files:
+                        np.testing.assert_array_equal(actual[field], expected[field])
+
+    def test_progress_uses_completed_steps_and_can_be_disabled(self):
+        advance = HMF.advance
+        progress = [
+            "[PROGRESS] job=1/1 step=2/4 (50.0%) elapsed=10.2s",
+            "[PROGRESS] job=1/1 step=4/4 (100.0%) elapsed=20.5s",
+        ]
+        for interval, expected_progress in [(10, progress), (0, [])]:
+            with self.subTest(interval=interval), tempfile.TemporaryDirectory() as directory:
+                elapsed = 0
+                step_times = iter([4, 10.25, 18, 20.5])
+
+                def advance_with_time(sim):
+                    nonlocal elapsed
+                    advance(sim)
+                    elapsed = next(step_times)
+
+                with (patch.object(HMF, "advance", advance_with_time),
+                      patch.object(run, "perf_counter", side_effect=lambda: elapsed),
+                      contextlib.redirect_stderr(io.StringIO()) as stderr):
+                    run.main([*BASE, "--output", directory, "--t-eval", ".2",
+                              "--progress-interval", str(interval)])
+                self.assertEqual(stderr.getvalue().splitlines(), [
+                    "Running 1 job with 1 worker",
+                    "[START] job=1/1 dt=0.05 n_theta=16 n_p=17 p_max=4.0 steps=4",
+                    *expected_progress,
+                    "[DONE] job=1/1 completed=1/1 elapsed=20.5s file=condition_0001.npz",
+                    "Completed 1/1 jobs in 20.5s",
+                ])
+
+    def test_zero_steps_and_worker_count_capped_by_jobs(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(HMF, "advance", autospec=True) as advance,
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            run.main([*SWEEP, "--output", directory, "--t-eval", "0", "--jobs", "10",
+                      "--progress-interval", "0.001"])
+            rows = read_tsv(Path(directory) / run.MANIFEST)
+        advance.assert_not_called()
+        self.assertEqual([row["n_steps"] for row in rows], ["0"] * 4)
+        self.assertIn("Running 4 jobs with 4 workers", stderr.getvalue())
+        self.assertEqual(stderr.getvalue().count("steps=0"), 4)
+        self.assertEqual(stderr.getvalue().count("[DONE]"), 4)
+        self.assertNotIn("[PROGRESS]", stderr.getvalue())
+
+    def test_invalid_execution_options(self):
+        args = run.make_parser().parse_args([*BASE, "--output", "results"])
+        self.assertEqual((args.jobs, args.progress_interval), (1, 30))
+        for option, values in [("--jobs", ("0", "-2", "1.5", "nan")),
+                               ("--progress-interval", ("-1", "nan", "inf", "invalid"))]:
+            for value in values:
+                with self.subTest(option=option, value=value), tempfile.TemporaryDirectory() as directory:
+                    target = Path(directory) / "output"
+                    with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                        run.main([*BASE, "--output", str(target), option, value])
+                    self.assertIn(option, stderr.getvalue().splitlines()[-1])
+                    self.assertFalse(target.exists())
+
+    def test_failed_job_stops_pending_work_and_does_not_write_manifest(self):
+        save = np.savez_compressed
+        log = run.log
+
+        for workers in (1, 2):
+            saving = Barrier(workers, timeout=5)
+            failed = Event()
+
+            def save_with_failure(path, **data):
+                saving.wait()
+                if path.name == "condition_0001.npz":
+                    raise OSError("simulated save failure")
+                self.assertTrue(failed.wait(timeout=5))
+                save(path, **data)
+
+            def notify_failure(message):
+                log(message)
+                if message.startswith("[ERROR]"):
+                    failed.set()
+
+            with self.subTest(workers=workers), tempfile.TemporaryDirectory() as directory:
+                manifest = Path(directory) / run.MANIFEST
+                if workers == 2:
+                    manifest.write_bytes(b"previous manifest\n")
+                with (patch.object(np, "savez_compressed", side_effect=save_with_failure),
+                      patch.object(run, "log", side_effect=notify_failure),
+                      contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error):
+                    run.main([*SWEEP, "--output", directory, "--jobs", str(workers)])
+                self.assertNotEqual(error.exception.code, 0)
+                logs = stderr.getvalue()
+                self.assertEqual(logs.count("[START]"), workers)
+                self.assertEqual(logs.count("[DONE]"), workers - 1)
+                self.assertIn("[ERROR] job=1/4 dt=0.0125 n_theta=16 n_p=17 p_max=4.0 steps=80 "
+                              "OSError: simulated save failure", logs)
+                self.assertNotIn("Completed", logs)
+                if workers == 2:
+                    self.assertEqual(manifest.read_bytes(), b"previous manifest\n")
+                else:
+                    self.assertFalse(manifest.exists())
 
 
 class RemapTest(unittest.TestCase):

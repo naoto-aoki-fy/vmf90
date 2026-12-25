@@ -115,8 +115,19 @@ Use comma-separated lists to specify each candidate directly.
 ```bash
 python3 run_convergence.py \
     --dt 0.1,0.05,0.025 --n-theta 8,16,32 --n-p 9,17,33 --p-max 2,4,8 \
-    --output results_list
+    --output results_list --jobs 4 --progress-interval 10
 ```
+
+Use `-j N` or `--jobs N` to run up to `N` conditions concurrently. `N` must
+be a positive integer and defaults to 1 for sequential execution. Memory usage
+increases with the number of parallel jobs because each job has its own solver
+and distribution. NPZ filenames and manifest row order are independent of
+completion order. The manifest is written after every job succeeds.
+
+The runner prints progress to standard error. Use `--progress-interval SECONDS`
+to set how often each job reports progress after completing a step. The default
+is 30 seconds. Set it to 0 to disable intermediate updates while keeping job
+start, completion, and error messages and the final timing summary.
 
 Use `START STOP RATIO` for geometric sequences.
 

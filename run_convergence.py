@@ -1,6 +1,7 @@
-"""Run one-at-a-time WBIC time evolution sweeps and save the distributions."""
+"""Run WBIC time evolution sweeps and save the distributions."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import dataclass, replace
 from decimal import Decimal, DecimalException, ROUND_HALF_UP
@@ -8,11 +9,13 @@ from fractions import Fraction
 import math
 from pathlib import Path
 import sys
+from threading import Lock
+from time import perf_counter
 
 import numpy as np
 
 from evaluate_wbic import ENERGY, MAGNETIZATION, geometric_terms
-from hmf import HMF, HMFError
+from hmf import HMF
 from run_wbic import add_sampling_argument, set_waterbag, wbic_half_widths
 
 
@@ -24,6 +27,10 @@ MANIFEST_COLUMNS = (
     "n_steps", "initial_mass", "initial_energy", "initial_magnetization",
     "final_mass", "final_energy", "final_magnetization",
 )
+
+
+class JobError(RuntimeError):
+    """A computation or save failed and has already been logged."""
 
 
 @dataclass(frozen=True)
@@ -57,6 +64,11 @@ def make_parser():
     parser.add_argument("--t-eval", type=float, default=1.0, help="evaluation time (default: %(default)s)")
     add_sampling_argument(parser)
     parser.add_argument("--output", type=Path, required=True, help="directory for the NPZ files and manifest")
+    parser.add_argument("-j", "--jobs", type=int, default=1, metavar="N",
+                        help="maximum concurrent jobs (default: %(default)s)")
+    parser.add_argument("--progress-interval", type=float, default=30, metavar="SECONDS",
+                        help="seconds between intermediate progress updates, 0 disables them "
+                             "(default: %(default)s)")
     return parser
 
 
@@ -174,14 +186,16 @@ def validate_conditions(conditions, args):
     return prepared
 
 
-def evolve(condition, prepared, args):
+def evolve(condition, prepared, args, on_step=None):
     """Initialize and advance by separate one-step calls, matching run_wbic.py."""
     n_steps, a, b = prepared
     with HMF(condition.n_theta, condition.n_p, condition.p_max, condition.dt, n_steps=1) as sim:
         set_waterbag(sim, a, b, sampling=args.sampling)
         initial = sim.observables()
-        for _ in range(n_steps):
+        for step in range(1, n_steps + 1):
             sim.advance()
+            if on_step is not None:
+                on_step(step)
         final = sim.observables()
         theta, p = sim.grid()
         f = sim.get_f()
@@ -194,6 +208,76 @@ def evolve(condition, prepared, args):
     return metadata, f, theta, p
 
 
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def run_jobs(conditions, prepared, args):
+    jobs = list(enumerate(conditions, 1))
+    total = len(jobs)
+    workers = min(args.jobs, total)
+    completed = 0
+    failed = False
+    lock = Lock()
+    job_label = "job" if total == 1 else "jobs"
+    worker_label = "worker" if workers == 1 else "workers"
+    log(f"Running {total} {job_label} with {workers} {worker_label}")
+
+    def run_job(index, condition):
+        nonlocal completed, failed
+        job = f"job={index}/{total}"
+        steps = prepared[condition][0]
+        details = " ".join(f"{name}={getattr(condition, name)}" for name in SERIES)
+        with lock:
+            # A worker can take another future before the main thread cancels it.
+            if failed:
+                return
+            started = last_update = perf_counter()
+            log(f"[START] {job} {details} steps={steps}")
+
+        def report_progress(step):
+            nonlocal last_update
+            now = perf_counter()
+            if now - last_update >= args.progress_interval:
+                with lock:
+                    log(f"[PROGRESS] {job} step={step}/{steps} ({step / steps:.1%}) "
+                        f"elapsed={now - started:.1f}s")
+                last_update = now
+
+        filename = f"condition_{index:04d}.npz"
+        try:
+            on_step = report_progress if args.progress_interval else None
+            metadata, f, theta, p = evolve(condition, prepared[condition], args, on_step)
+            np.savez_compressed(args.output / filename, f=f, theta=theta, p=p, **metadata)
+        except Exception as error:
+            with lock:
+                failed = True
+                log(f"[ERROR] {job} {details} steps={steps} {type(error).__name__}: {error}")
+            raise JobError from error
+
+        with lock:
+            completed += 1
+            log(f"[DONE] {job} completed={completed}/{total} "
+                f"elapsed={perf_counter() - started:.1f}s file={filename}")
+        memberships = ",".join(name for name in SERIES if name in conditions[condition])
+        return dict(file=filename, series=memberships, **metadata)
+
+    if workers == 1:
+        return [run_job(index, condition) for index, condition in jobs]
+
+    rows = [None] * total
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {executor.submit(run_job, index, condition): index - 1 for index, condition in jobs}
+        try:
+            for future in as_completed(futures):
+                rows[futures[future]] = future.result()
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+    return rows
+
+
 def write_tsv(path, columns, rows):
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, columns, delimiter="\t", lineterminator="\n")
@@ -204,21 +288,20 @@ def write_tsv(path, columns, rows):
 def main(argv=None):
     parser = make_parser()
     args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
+    if not math.isfinite(args.progress_interval) or args.progress_interval < 0:
+        parser.error("--progress-interval must be finite and nonnegative")
     try:
         conditions = calculation_conditions(args)
         prepared = validate_conditions(conditions, args)
         args.output.mkdir(parents=True, exist_ok=True)
-        rows = []
-        for index, (condition, series) in enumerate(conditions.items(), 1):
-            try:
-                metadata, f, theta, p = evolve(condition, prepared[condition], args)
-            except (ValueError, HMFError, MemoryError, FloatingPointError) as error:
-                raise ValueError(f"{condition}: {error}") from error
-            filename = f"condition_{index:04d}.npz"
-            np.savez_compressed(args.output / filename, f=f, theta=theta, p=p, **metadata)
-            memberships = ",".join(name for name in SERIES if name in series)
-            rows.append(dict(file=filename, series=memberships, **metadata))
+        started = perf_counter()
+        rows = run_jobs(conditions, prepared, args)
         write_tsv(args.output / MANIFEST, MANIFEST_COLUMNS, rows)
+        log(f"Completed {len(rows)}/{len(rows)} jobs in {perf_counter() - started:.1f}s")
+    except JobError:
+        raise SystemExit(1) from None
     except (ValueError, OSError) as error:
         parser.error(str(error))
 
