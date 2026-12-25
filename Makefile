@@ -42,6 +42,7 @@ $(LIBRARY): $(OBJECTS) src/hmf.map
 	$(FC) $(LDFLAGS) -shared -Wl,--version-script=src/hmf.map -o $@ $(OBJECTS)
 
 test: hmf
+	$(PYTHON) -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else "Python 3.10 or later is required")'
 	$(PYTHON) -m unittest discover -s tests -v
 
 clean:

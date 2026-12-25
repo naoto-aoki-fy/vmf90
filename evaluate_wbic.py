@@ -2,7 +2,7 @@
 
 import argparse
 import csv
-from decimal import Decimal, InvalidOperation, Overflow, ROUND_HALF_UP, localcontext
+from decimal import Decimal, InvalidOperation, Overflow, ROUND_HALF_UP, getcontext
 import math
 from pathlib import Path
 import tempfile
@@ -33,8 +33,8 @@ def parse_grid_counts(value):
         raise argparse.ArgumentTypeError("expected comma-separated integers") from error
 
 
-def geometric_candidates(start, stop, ratio_text):
-    """Expand a geometric range using exact terms for the stopping test."""
+def geometric_terms(start, stop, ratio_text):
+    """Yield the unrounded Decimal terms within an inclusive geometric range."""
     try:
         ratio = Decimal(ratio_text)
     except InvalidOperation as error:
@@ -43,8 +43,6 @@ def geometric_candidates(start, stop, ratio_text):
         raise ValueError("range RATIO must be finite and positive")
     if ratio == 1:
         raise ValueError("range RATIO must not equal 1")
-    if start < 2 or stop < 1:
-        raise ValueError("geometric range START must be at least 2 and STOP must be positive")
     if start < stop and ratio < 1:
         raise ValueError("range RATIO must be greater than 1 for an ascending range")
     if start > stop and ratio > 1:
@@ -53,16 +51,24 @@ def geometric_candidates(start, stop, ratio_text):
     lower, upper = sorted((start, stop))
     term = Decimal(start)
     ratio_digits = len(ratio.as_tuple().digits)
-    counts = []
-    with localcontext() as context:
-        context.prec = len(term.as_tuple().digits)
-        context.traps[Overflow] = False  # An overflowing term is beyond the range.
-        while lower <= term <= upper:
-            counts.append(int(term.to_integral_value(rounding=ROUND_HALF_UP)))
-            # Allow enough digits for an exact product before checking the bounds.
-            context.prec += ratio_digits
-            term *= ratio
-    return counts
+    context = getcontext().copy()
+    context.prec = len(term.as_tuple().digits)
+    context.traps[Overflow] = False  # An overflowing term is beyond the range.
+    while lower <= term <= upper:
+        yield term
+        # Allow enough digits for an exact product before checking the bounds.
+        context.prec += ratio_digits
+        term = context.multiply(term, ratio)
+
+
+def geometric_candidates(start, stop, ratio_text):
+    """Expand a geometric range of grid counts."""
+    if start < 2 or stop < 1:
+        raise ValueError("geometric range START must be at least 2 and STOP must be positive")
+    return [
+        int(term.to_integral_value(rounding=ROUND_HALF_UP))
+        for term in geometric_terms(start, stop, ratio_text)
+    ]
 
 
 def grid_candidates(values, bounds, *, geometric=False):

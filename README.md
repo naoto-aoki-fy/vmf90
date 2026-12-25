@@ -20,7 +20,8 @@ Requirements
 ------------
 
 - GNU Make and gfortran to build the shared library on Linux.
-- Python 3.9 or later and NumPy for the Python wrapper and regression tests.
+- Python 3.10 or later and NumPy for the Python wrapper and regression tests.
+- deblais 2.3.0 and `rsvg-convert` for `plot_convergence.py`.
 
 Usage
 -----
@@ -102,6 +103,45 @@ python3 evaluate_wbic.py \
 
 Run `make test` to verify the library, including the numerical regression
 against the legacy solver.
+
+### WBIC time evolution convergence
+
+`run_convergence.py` saves the final phase-space distribution for each
+condition. Supply one candidate specification for each of the four parameters.
+By default, the last candidate for each parameter sets the shared baseline.
+
+Use comma-separated lists to specify each candidate directly.
+
+```bash
+python3 run_convergence.py \
+    --dt 0.1,0.05,0.025 --n-theta 8,16,32 --n-p 9,17,33 --p-max 2,4,8 \
+    --output results_list
+```
+
+Use `START STOP RATIO` for geometric sequences.
+
+```bash
+python3 run_convergence.py \
+    --dt-geometric 0.1 0.025 0.5 --n-theta-geometric 8 32 2 \
+    --n-p-geometric 9 36 2 --p-max-geometric 2 8 2 \
+    --output results_geometric
+```
+
+The two specification methods can be mixed, and explicit baseline values can
+select any of the corresponding candidates.
+
+```bash
+python3 run_convergence.py \
+    --dt-geometric 0.1 0.025 0.5 --n-theta 8,16,32 \
+    --n-p 9,17,33 --p-max-geometric 2 8 2 \
+    --base-dt 0.05 --base-n-theta 16 --base-n-p 17 --base-p-max 4 \
+    --output results
+python3 plot_convergence.py results --output convergence --ot-refine 1
+```
+
+The plot command writes `convergence.tsv` and four SVG/PNG pairs with the
+`convergence` prefix. Use `--t-eval 0` on the run command to compare the initial
+distributions. See the [numerical method and output fields](doc/convergence.md).
 
 Documentation
 -------------
