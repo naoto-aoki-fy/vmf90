@@ -58,7 +58,8 @@ class EvaluationTest(unittest.TestCase):
                 ("n-p", 16, 10), ("n-p", 16, 8),
             ]
             self.assertEqual(evaluate.call_args_list, [
-                call(n_theta, n_p, 4.0, A, B) for _, n_theta, n_p in expected
+                call(n_theta, n_p, 4.0, A, B, sampling="cell-average")
+                for _, n_theta, n_p in expected
             ])
             self.assertEqual(close_solver.call_count, len(expected))
             for args, _ in close_solver.call_args_list:
@@ -77,13 +78,21 @@ class EvaluationTest(unittest.TestCase):
             self.assertEqual(float(row["dp"]), 8.0 / (int(row["n_p"]) - 1))
             self.assertEqual(float(row["w2"]), math.hypot(float(row["w2_theta"]), float(row["w2_p"])))
             if row["vary"] == "n-theta":
-                self.assertEqual(row["w2_p"], baseline["w2_p"])
+                self.assertAlmostEqual(float(row["w2_p"]), float(baseline["w2_p"]), places=14)
             if row["vary"] == "n-p":
-                self.assertEqual(row["w2_theta"], baseline["w2_theta"])
+                self.assertAlmostEqual(float(row["w2_theta"]), float(baseline["w2_theta"]), places=14)
+
+    def test_default_output_filename_identifies_sampling_method(self):
+        for sampling, filename in [([], "evaluate_cell_average.csv"),
+                                   (["--sampling", "point"], "evaluate_point.csv")]:
+            with self.subTest(sampling=sampling), patch.object(evaluation, "write_results") as write:
+                evaluation.main(["--n-theta", "8", "--n-p", "9", "--p-max", "4", *sampling])
+                self.assertEqual(write.call_args.args[0], Path(filename))
 
     def test_invalid_condition_preserves_existing_output_and_leaves_no_new_output(self):
         cases = [
-            (["--n-theta", "3", "16", "--n-p", "9", "--p-max", "4"], "contains no grid points"),
+            (["--sampling", "point", "--n-theta", "3", "16", "--n-p", "9", "--p-max", "4"],
+             "contains no grid points"),
             (["--n-theta", "1", "16", "--n-p", "9", "--p-max", "4"], "at least 2"),
             (["--n-theta", "16", "--n-p", "9", "--p-max", "nan"], "finite and positive"),
             (["--n-theta", "16", "--n-p", "9", "--p-max", "1"], "exceeds the momentum domain"),
@@ -114,7 +123,7 @@ class EvaluationTest(unittest.TestCase):
         ]:
             with self.subTest(n_theta=n_theta, n_p=n_p):
                 with HMF(n_theta, n_p, 4.0, 1.0, n_steps=1) as sim:
-                    set_waterbag(sim, A, B)
+                    set_waterbag(sim, A, B, sampling="point")
                     rectangle = evaluation.cell_rectangle(sim.get_f(), 4.0)
                 self.assertEqual(rectangle.center_theta, 0.0)
                 self.assertEqual(rectangle.center_p, 0.0)
@@ -135,7 +144,7 @@ class EvaluationTest(unittest.TestCase):
 
     def test_solver_waterbag_at_both_momentum_limits_is_clipped(self):
         with HMF(16, 9, B, 1.0, n_steps=1) as sim:
-            set_waterbag(sim, A, B)
+            set_waterbag(sim, A, B, sampling="point")
             f = sim.get_f()
         self.assertTrue(np.any(f[0] > 0) and np.any(f[-1] > 0))
         rectangle = evaluation.cell_rectangle(f, B)
@@ -185,6 +194,50 @@ class EvaluationTest(unittest.TestCase):
         rectangle = evaluation.Rectangle(0.0, width, 0.0, B, 1.0 / (4 * width * B))
         angular, _, _ = evaluation.wasserstein_distances(rectangle, A, B)
         self.assertTrue(math.isclose(angular, (width - A) / math.sqrt(3), rel_tol=1e-15))
+
+        reconstructed = evaluation.marginal_distance(np.array([-width, width]), np.array([1.0]),
+                                                     A, angular=True)
+        self.assertEqual(reconstructed, angular)
+
+    def test_cell_average_distances_agree_with_numerical_integration(self):
+        nodes, weights = np.polynomial.legendre.leggauss(24)
+        positions = (nodes + 1.0) / 2.0
+        p_max = 3.0
+
+        def integrate(edges, masses, half_width, cost):
+            # Integrate in physical space using each constant-density segment.
+            mass = np.sum(masses)
+            cumulative = integral = 0.0
+            for left, right, weight in zip(edges[:-1], edges[1:], masses / mass):
+                x = left + (right - left) * positions
+                u = cumulative + weight * (x - left) / (right - left)
+                integral += weight * np.dot(weights, cost(x - half_width * (2 * u - 1))) / 2.0
+                cumulative += weight
+            return math.sqrt(integral)
+
+        for n_theta, n_p, a, b in [
+            (8, 9, A, B), (9, 8, math.pi - 0.08, 2.9), (3, 2, 0.0, 0.0),
+        ]:
+            with self.subTest(n_theta=n_theta, n_p=n_p, a=a, b=b):
+                with HMF(n_theta, n_p, p_max, 1.0, n_steps=1) as sim:
+                    set_waterbag(sim, a, b)
+                    theta, p = sim.grid()
+                    f = sim.get_f()
+                theta_edges = np.r_[-math.pi, (theta[:-1] + theta[1:]) / 2,
+                                    (theta[-1] + math.pi) / 2, math.pi]
+                p_edges = np.r_[-p_max, (p[:-1] + p[1:]) / 2, p_max]
+                theta_mass = f.sum(axis=0)
+                angular = integrate(theta_edges, np.r_[theta_mass[0] / 2, theta_mass[1:],
+                                                       theta_mass[0] / 2],
+                                    a, lambda d: (2 * np.sin(d / 2))**2)
+                momentum = integrate(p_edges, f.sum(axis=1), b, np.square)
+                actual = evaluation.evaluate_condition(n_theta, n_p, p_max, a, b)[-3:]
+                np.testing.assert_allclose(actual, (angular, momentum, math.hypot(angular, momentum)),
+                                           rtol=1e-13, atol=0.0)
+
+    def test_cell_average_full_domain_has_zero_distance_to_roundoff(self):
+        distances = evaluation.evaluate_condition(9, 8, 3.0, math.pi, 3.0)[-3:]
+        np.testing.assert_allclose(distances, 0.0, rtol=0.0, atol=2e-15)
 
 
 if __name__ == "__main__":

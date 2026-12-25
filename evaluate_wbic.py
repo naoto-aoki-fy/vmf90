@@ -98,10 +98,8 @@ def cell_rectangle(f, p_max):
     return Rectangle(center_theta, half_width_theta, center_p, half_width_p, normalized_density)
 
 
-def wasserstein_distances(rectangle, a, b):
-    """Return the angular, momentum, and combined W2 distances."""
-    center = rectangle.center_theta
-    delta = rectangle.half_width_theta - a
+def angular_mean_cost(center, delta):
+    """Average the angular cost for displacement center + delta*t, t in [-1, 1]."""
     if abs(delta) < 0.1:
         x2 = delta * delta
         # Evaluate 1 - sinc(delta) directly near zero.
@@ -111,25 +109,70 @@ def wasserstein_distances(rectangle, a, b):
     else:
         one_minus_sinc = 1.0 - math.sin(delta) / delta
     # 2 * (1 - cos(center)) is also ill-conditioned near zero.
-    w2_theta = math.sqrt(4.0 * math.sin(center / 2.0)**2
-                         + 2.0 * math.cos(center) * one_minus_sinc)
+    return 4.0 * math.sin(center / 2.0)**2 + 2.0 * math.cos(center) * one_minus_sinc
+
+
+def wasserstein_distances(rectangle, a, b):
+    """Return the angular, momentum, and combined W2 distances."""
+    w2_theta = math.sqrt(angular_mean_cost(rectangle.center_theta, rectangle.half_width_theta - a))
     w2_p = math.hypot(rectangle.center_p, (rectangle.half_width_p - b) / math.sqrt(3.0))
     return w2_theta, w2_p, math.hypot(w2_theta, math.sqrt(LAMBDA) * w2_p)
 
 
-def evaluate_condition(n_theta, n_p, p_max, a, b):
+def marginal_distance(edges, masses, half_width, *, angular=False):
+    """Integrate the displacement cost over the marginal's inverse CDF."""
+    occupied = masses > 0.0
+    probabilities = masses[occupied] / masses.sum()
+    lower, upper = edges[:-1][occupied], edges[1:][occupied]
+    # Each occupied cell maps its CDF interval linearly onto its full width.
+    # The reference inverse CDF is half_width * (2*u - 1).
+    u_mid = probabilities.cumsum() - probabilities / 2.0
+    centers = (lower + upper) / 2.0 - half_width * (2.0 * u_mid - 1.0)
+    deltas = (upper - lower) / 2.0 - half_width * probabilities
+    if angular:
+        cost = math.fsum(
+            weight * angular_mean_cost(center, delta)
+            for weight, center, delta in zip(probabilities, centers, deltas)
+        )
+    else:
+        cost = probabilities @ (centers**2 + deltas**2 / 3.0)
+    return math.sqrt(cost)
+
+
+def cell_average_distances(rho, phi, p_max, a, b):
+    """Reconstruct piecewise-constant marginals from the solver's cell masses."""
+    import numpy as np
+
+    from run_wbic import cell_edges
+
+    dtheta = math.tau / rho.size
+    dp = 2.0 * p_max / (phi.size - 1)
+    theta_edges = cell_edges(rho.size, dtheta, math.pi, periodic=True)
+    p_edges = cell_edges(phi.size, dp, p_max)
+    # Split the periodic cell at -pi across both ends of the angular domain.
+    seam = rho[0] / 2.0
+    theta_masses = np.concatenate(([seam], rho[1:], [seam])) * dtheta
+    # Momentum endpoint cells are half as wide but still carry phi[j] * dp.
+    w2_theta = marginal_distance(theta_edges, theta_masses, a, angular=True)
+    w2_p = marginal_distance(p_edges, phi * dp, b)
+    return w2_theta, w2_p, math.hypot(w2_theta, math.sqrt(LAMBDA) * w2_p)
+
+
+def evaluate_condition(n_theta, n_p, p_max, a, b, *, sampling="cell-average"):
     """Generate and inspect one initial distribution without advancing it."""
     from hmf import HMF
     from run_wbic import set_waterbag
 
     # The solver requires a positive time step even for initialization only.
     with HMF(n_theta, n_p, p_max, dt=1.0, n_steps=1) as sim:
-        set_waterbag(sim, a, b)
-        f = sim.get_f()
-    rectangle = cell_rectangle(f, p_max)
+        set_waterbag(sim, a, b, sampling=sampling)
+        if sampling == "point":
+            distances = wasserstein_distances(cell_rectangle(sim.get_f(), p_max), a, b)
+        else:
+            distances = cell_average_distances(sim.get_rho(), sim.get_phi(), p_max, a, b)
     return (
         n_theta, n_p, p_max, math.tau / n_theta, 2.0 * p_max / (n_p - 1),
-        *wasserstein_distances(rectangle, a, b),
+        *distances,
     )
 
 
@@ -152,7 +195,7 @@ def write_results(output, rows):
 
 def main(argv=None):
     from hmf import HMFError
-    from run_wbic import wbic_half_widths
+    from run_wbic import add_sampling_argument, wbic_half_widths
 
     parser = argparse.ArgumentParser(description=__doc__)
     for direction in ("theta", "p"):
@@ -163,7 +206,11 @@ def main(argv=None):
                            metavar=("START", "STOP", "STEP"),
                            help="inclusive grid count range, with the baseline last")
     parser.add_argument("--p-max", type=float, required=True, help="momentum domain half-width")
-    parser.add_argument("--output", type=Path, required=True, help="destination TSV file")
+    add_sampling_argument(parser)
+    parser.add_argument(
+        "--output", type=Path,
+        help="destination TSV file (default: evaluate_cell_average.csv or evaluate_point.csv)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -175,11 +222,12 @@ def main(argv=None):
         rows = []
         for vary, n_theta, n_p in evaluation_conditions(theta_counts, p_counts):
             try:
-                result = evaluate_condition(n_theta, n_p, args.p_max, a, b)
+                result = evaluate_condition(n_theta, n_p, args.p_max, a, b, sampling=args.sampling)
             except (ValueError, HMFError, MemoryError, FloatingPointError) as error:
                 raise ValueError(f"N_theta={n_theta}, N_p={n_p}: {error}") from error
             rows.append((vary, *result))
-        write_results(args.output, rows)
+        output = args.output or Path(f"evaluate_{args.sampling.replace('-', '_')}.csv")
+        write_results(output, rows)
     except (ValueError, OSError) as error:
         parser.error(str(error))
 

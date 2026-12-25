@@ -55,14 +55,24 @@ python3 run_wbic.py \
     --e 0.65 \
     --m0 0.95 \
     --dt 0.05 \
-    --output-steps 4
+    --output-steps 4 > run_cell_average.tsv
 ```
 
 The script prints tab-separated observations at model time zero and every four
-integration steps in this example. Press Ctrl+C to stop. The measured initial
-energy and magnetization can differ from the requested values because the
-waterbag is sampled on the grid without edge weights. Angle unwrapping assumes
-the magnetization rotates by less than half a turn in one integration step.
+integration steps in this example. Press Ctrl+C to stop. Angle unwrapping
+assumes the magnetization rotates by less than half a turn in one integration
+step.
+
+Both `run_wbic.py` and `evaluate_wbic.py` default to `--sampling cell-average`.
+This weights each cell by its overlap with the waterbag. The measured initial
+energy and magnetization can still differ from the requested values after
+discretization. Use `--sampling point` to reproduce the previous grid-point
+classification and save those observations to a file such as `run_point.tsv`.
+
+`evaluate_wbic.py` compares the initial grid distribution with the continuous
+waterbag and writes a nine-column TSV. Its default filename is
+`evaluate_cell_average.csv` for cell-average sampling or `evaluate_point.csv`
+for point sampling. Use `--output` to supply a filename.
 
 Run `make test` to verify the library, including the numerical regression
 against the legacy solver.

@@ -6,7 +6,7 @@ from itertools import islice
 import math
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -29,20 +29,62 @@ class WaterbagTest(unittest.TestCase):
         self.assertEqual(wbic_half_widths(0.0, 1.0, 2.0), (0.0, 0.0))
         self.assertEqual(wbic_half_widths(2.0 / 3.0, 1.0, 2.0), (0.0, 2.0))
 
-    def test_initial_distribution_is_uniform_and_normalized(self):
+    def test_point_distribution_is_uniform_and_normalized(self):
         with HMF(8, 9, 2.0, 0.05, n_steps=1) as sim:
-            set_waterbag(sim, math.pi / 2, 1.0)
+            set_waterbag(sim, math.pi / 2, 1.0, sampling="point")
             f = sim.get_f()
             expected = np.zeros((9, 8))
             expected[2:7, 2:7] = 1.0 / (25 * (math.pi / 4) * 0.5)
             np.testing.assert_array_equal(f, expected)
             self.assertAlmostEqual(sim.observables().mass, 1.0, places=14)
 
-    def test_degenerate_waterbag_with_a_grid_point_is_normalized(self):
+    def test_point_sampling_normalizes_zero_widths_when_origin_is_a_grid_point(self):
         with HMF(8, 9, 2.0, 0.05, n_steps=1) as sim:
-            set_waterbag(sim, *wbic_half_widths(0.0, 1.0, 2.0))
+            set_waterbag(sim, 0.0, 0.0, sampling="point")
             np.testing.assert_array_equal(np.argwhere(sim.get_f() > 0), [[4, 4]])
             self.assertAlmostEqual(sim.observables().mass, 1.0, places=14)
+
+    def test_cell_average_uses_full_partial_and_empty_cell_areas(self):
+        with HMF(8, 9, 2.0, 0.05, n_steps=1) as sim:
+            set_waterbag(sim, 5 * math.pi / 16, 0.625)
+            weights = [0, 0, 0, 0.75, 1, 0.75, 0, 0, 0]
+            expected = np.outer(weights, weights[:-1]) / (6.25 * (math.pi / 4) * 0.5)
+            np.testing.assert_allclose(sim.get_f(), expected, rtol=1e-14, atol=0.0)
+            self.assertAlmostEqual(sim.observables().mass, 1.0, places=14)
+
+    def test_cell_average_wraps_angular_cells_and_clips_momentum_cells(self):
+        for n_theta in (8, 9):
+            for n_p in (8, 9):
+                with self.subTest(n_theta=n_theta, n_p=n_p):
+                    dtheta = math.tau / n_theta
+                    dp = 4.0 / (n_p - 1)
+                    with HMF(n_theta, n_p, 2.0, 0.05, n_steps=1) as sim:
+                        a, b = math.pi - dtheta / 4, 2.0 - dp / 4
+                        set_waterbag(sim, a, b)
+                        theta_weights = np.ones(n_theta)
+                        theta_weights[0] = 0.5
+                        p_weights = np.ones(n_p)
+                        p_weights[[0, -1]] = 0.25
+                        expected = np.outer(p_weights, theta_weights) / (4 * a * b)
+                        f = sim.get_f()
+                        np.testing.assert_allclose(f, expected, rtol=1e-14, atol=0.0)
+                        np.testing.assert_array_equal(f, f[::-1, (-np.arange(n_theta)) % n_theta])
+                        self.assertAlmostEqual(sim.observables().mass, 1.0, places=14)
+
+    def test_zero_widths_split_equally_only_when_origin_is_on_a_cell_boundary(self):
+        for n_theta, theta_indices in [(8, [4]), (9, [4, 5])]:
+            for n_p, p_indices in [(8, [3, 4]), (9, [4])]:
+                with self.subTest(n_theta=n_theta, n_p=n_p):
+                    with HMF(n_theta, n_p, 2.0, 0.05, n_steps=1) as sim:
+                        set_waterbag(sim, *wbic_half_widths(0.0, 1.0, 2.0))
+                        f = sim.get_f()
+                        expected = np.zeros_like(f)
+                        expected[np.ix_(p_indices, theta_indices)] = (
+                            1.0 / (len(theta_indices) * len(p_indices) *
+                                   (math.tau / n_theta) * (4.0 / (n_p - 1)))
+                        )
+                        np.testing.assert_allclose(f, expected, rtol=1e-14, atol=0.0)
+                        self.assertAlmostEqual(sim.observables().mass, 1.0, places=14)
 
     def assert_cli_error(self, args, message):
         argv = [item for pair in args.items() for item in pair]
@@ -76,12 +118,32 @@ class WaterbagTest(unittest.TestCase):
             ({"--e": "inf"}, "--e must be finite"),
             ({"--e": "0", "--m0": "0.5"}, "below the minimum energy"),
             ({"--e": "1"}, "exceeds the momentum domain"),
-            ({"--n-theta": "9", "--m0": "1"}, "contains no grid points"),
-            ({"--n-p": "8", "--m0": "0", "--e": "0.5"}, "contains no grid points"),
+            ({"--sampling": "point", "--n-theta": "9", "--m0": "1"}, "contains no grid points"),
+            ({"--sampling": "point", "--n-p": "8", "--m0": "0", "--e": "0.5"},
+             "contains no grid points"),
         )
         for overrides, message in cases:
             with self.subTest(overrides=overrides):
                 self.assert_cli_error(CLI_ARGS | overrides, message)
+
+    def test_default_cli_initializes_when_no_grid_point_is_inside(self):
+        def first_two_rows(sim, steps):
+            return islice(observations(sim, steps), 2)
+
+        args = CLI_ARGS | {"--n-theta": "3", "--n-p": "2"}
+        self.assert_cli_error(args | {"--sampling": "point"}, "contains no grid points")
+        argv = [item for pair in args.items() for item in pair]
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), patch("run_wbic.observations", side_effect=first_two_rows):
+            main(argv)
+        header, initial, later = (line.split("\t") for line in stdout.getvalue().splitlines())
+        self.assertEqual(header, [
+            "time", "wall_time_s", "energy", "magnetization", "angle_rad", "angle_unwrapped_rad",
+        ])
+        self.assertEqual(len(initial), len(header))
+        self.assertEqual(len(later), len(header))
+        self.assertEqual(float(initial[0]), 0.0)
+        self.assertAlmostEqual(float(later[0]), 0.2)
 
     def test_output_interval_preserves_observed_trajectory(self):
         def rows(interval, length):
