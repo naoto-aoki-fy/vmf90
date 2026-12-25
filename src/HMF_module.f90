@@ -30,8 +30,11 @@
 !!
 
 module HMF_module
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_nan
   use Vlasov_module
   implicit none
+  private
+  public :: HMF, newHMF, compute_M, compute_force, compute_phys, compute_moments, compute_edf
 
   !> This type holds the data to describe a HMF system.
   type HMF
@@ -57,95 +60,38 @@ module HMF_module
      double precision :: epsilon
      !> External field.
      double precision :: Hfield
-     !> Entropy
-     double precision :: entropy
      !> I2
      double precision :: I2
      !> I3
      double precision :: I3
-     !> Moments of p
-     double precision, allocatable :: pn(:)
-     !> Moments of e
-     double precision, allocatable :: hn(:)
   end type HMF
   
 contains
   
-  !> Initializes a HMF variable.
-  !!
-  !! @param this A type(HMF) variable.
-  !! @param Nx The number of grid points in the x direction.
-  !! @param Nv The number of grid points in the v direction.
-  !! @param vmax Upper bound of the box in velocity.
-  !! @param vmin Lower bound of the box in velocity.
-  !! @param Nedf Number of points for the energy DF.
-  !! @param model Textual declaration of the model.
-  !! @param epsilon Coupling parameter.
-  !! @param Hfield External field.
-  !! @param n_moments number of moments of p to compute
-  subroutine newHMF(this,Nx,Nv,vmax,vmin, Nedf, model, epsilon, Hfield, n_pmoments, n_hmoments)
+  !> Initializes the grid and allocates optional diagnostics.
+  subroutine newHMF(this, Nx, Nv, vmax, dt, is_ext, epsilon, Hfield, Nedf, status)
     type(HMF), intent(out) :: this
-    integer, intent(in) :: Nx, Nv
-    double precision, intent(in) :: vmax
-    double precision, intent(in), optional :: vmin
-    integer, intent(in), optional :: Nedf
-    character(len=12), optional, intent(in) :: model
-    double precision, optional, intent(in) :: epsilon, Hfield
-    integer, optional, intent(in) :: n_pmoments, n_hmoments
-    double precision :: vmin_final
+    integer, intent(in) :: Nx, Nv, Nedf
+    double precision, intent(in) :: vmax, dt, epsilon, Hfield
+    logical, intent(in) :: is_ext
+    integer, intent(out) :: status
 
-    if (present(vmin)) then
-       vmin_final = vmin
-    else
-       vmin_final = -vmax
-    end if
+    call new(this%V, Nx, Nv, vmax, dt, status)
+    if (status /= 0) return
 
-    call new(this%V,Nx,Nv,PI,vmax,vmin=vmin_final,is_periodic=.true.)
+    this%is_ext = is_ext
+    this%epsilon = epsilon
+    this%Hfield = Hfield
 
-    if (present(Nedf).and.Nedf.gt.1) then
-       allocate(this%edf(Nedf))
+    if (Nedf > 0) then
+       allocate(this%edf(Nedf), stat=status)
+       if (status /= 0) return
        this%e_min = -1.d0
-       this%e_max = max(vmin_final,vmax)**2*0.5d0 + 1.d0
-       this%de = (this%e_max - this%e_min)/ Nedf
+       this%e_max = vmax**2*0.5d0 + 1.d0
+       this%de = (this%e_max - this%e_min)/Nedf
     end if
-
-    if (present(model)) then
-       if (model.eq.'HMFext') then
-          this%is_ext = .true.
-          if (present(epsilon)) then
-             this%epsilon = epsilon
-          else
-             this%epsilon = 1.d0
-          end if
-          if (present(Hfield)) then
-             this%Hfield = Hfield
-          else
-             this%Hfield = 0.d0
-          end if
-       else
-          this%is_ext = .false.
-          this%epsilon = 1.d0
-          this%Hfield = 0.d0
-       end if
-
-    end if
-
-    if (present(n_pmoments)) then
-       if (n_pmoments .gt. 0) then
-          allocate(this%pn(n_pmoments))
-          this%pn = 0.d0
-       end if
-    end if
-
-    if (present(n_hmoments)) then
-       if (n_hmoments .gt. 0) then
-          allocate(this%hn(n_hmoments))
-          this%hn = 0.d0
-       end if
-    end if
-
   end subroutine newHMF
-  
+
   !> Computes the magnetization.
   !!
   !! @param this A type(HMF) variable.
@@ -195,25 +141,7 @@ contains
     type(HMF), intent(inout) :: this
 
     integer :: i,m
-    double precision :: loopf, looph
-    integer :: n, n_pmoments, n_hmoments
-    logical :: do_pn, do_hn
-
-    if (allocated(this%pn)) then
-       this%pn = 0.d0
-       do_pn = .true.
-       n_pmoments = size(this%pn)
-    else
-       do_pn = .false.
-    end if
-
-    if (allocated(this% hn)) then
-       this% hn = 0
-       do_hn = .true.
-       n_hmoments = size(this% hn)
-    else
-       do_hn = .false.
-    end if
+    double precision :: loopf
 
     if (this%is_ext) then
        this%V%en_int= this%epsilon * 0.5d0 * (1.d0 - this%Mx**2 - this%My**2) + this%Hfield*(1-this%Mx)
@@ -223,7 +151,8 @@ contains
     this%V%en_kin = 0.d0
     this%V%momentum = 0.d0
     this%V%masse = 0.d0
-    this%I2 = 0.d0 ; this%I3 = 0.d0 ; this%entropy = 0.d0
+    this%I2 = 0.d0
+    this%I3 = 0.d0
     do i=1,this%V%Nx
        do m=1,this%V%Nv
           loopf = this%V%f(i,m)
@@ -231,21 +160,6 @@ contains
           this%V%momentum = this%V%momentum + get_v(this%V,m) * loopf
           this%I2 = this%I2 + loopf**2
           this%I3 = this%I3 + loopf**3
-          if (do_pn) then
-             do n=1,n_pmoments
-                this%pn(n) = this%pn(n) + (get_v(this%V, m)**n) * loopf
-             end do
-          end if
-          if (do_hn) then
-             looph = single_h(get_v(this%V, m), get_x(this%V, i), this% Mx, this% My, this% epsilon, this% Hfield)
-             do n=1,n_hmoments
-                this%hn(n) = this%hn(n) + looph**n * loopf
-             end do
-          end if
-          if (loopf.gt.0.d0 .and. loopf.lt.this%f0) then
-             loopf = loopf/this%f0
-             this%entropy = this%entropy + loopf*log(loopf) + (1.d0-loopf)*log(1.d0-loopf)
-          end if
        end do
     end do
     this%V%masse = sum(this%V%f(1:this%V%Nx,:))
@@ -254,36 +168,56 @@ contains
     this%V%masse    = this%V%masse       * this%V%dx * this%V%dv
     this%I2  = this%I2                   * this%V%dx * this%V%dv
     this%I3  = this%I3                   * this%V%dx * this%V%dv
-    this%entropy  = this%entropy         * this%V%dx * this%V%dv
     this%V%energie = this%V%en_int + this%V%en_kin
-    if (do_pn) then
-       this%pn = this%pn * this%V%dx * this%V%dv
-    end if
-    if (do_hn) then
-       this% hn = this%hn * this%V%dx * this%V%dv
-    end if
-
   end subroutine compute_phys
+
+  !> Computes moments of momentum or the single-particle Hamiltonian.
+  subroutine compute_moments(this, moments, energy_moments)
+    type(HMF), intent(in) :: this
+    double precision, intent(out) :: moments(:)
+    logical, intent(in) :: energy_moments
+    integer :: i, m, n
+    double precision :: value
+
+    moments = 0.d0
+    do i=1,this%V%Nx
+       do m=1,this%V%Nv
+          value = get_v(this%V,m)
+          if (energy_moments) then
+             value = single_h(value, get_x(this%V,i), this%Mx, this%My, this%epsilon, this%Hfield)
+          end if
+          do n=1,size(moments)
+             moments(n) = moments(n) + value**n * this%V%f(i,m)
+          end do
+       end do
+    end do
+    moments = moments * this%V%dx * this%V%dv
+  end subroutine compute_moments
 
   !> Computes the energy distribution function.
   !!
   !! @param this A type(HMF) variable.
-  subroutine compute_edf(this)
+  subroutine compute_edf(this, computed)
     type(HMF), intent(inout) :: this
 
+    logical, intent(out) :: computed
     integer :: i, m, n, pos
-    double precision :: h
+    double precision :: h, bin
 
+    computed = .false.
     n = size(this%edf)
     this%edf=0.d0
     do i=1,this%V%Nx
        do m=1,this%V%Nv
           h = single_h(get_v(this%V,m), get_x(this%V,i), this% Mx, this% My, this% epsilon, this% Hfield)
-          pos = max(min(floor((h-this%e_min)/this%de),size(this%edf)-1)+1, 1)
+          bin = (h-this%e_min)/this%de
+          if (ieee_is_nan(bin)) return
+          pos = floor(max(0.d0, min(bin, dble(n-1)))) + 1
           this%edf(pos) = this%edf(pos) + this%V%f(i,m)*this%V%dx*this%V%dv/this%de
        end do
     end do
      
+    computed = .true.
   end subroutine compute_edf
 
   pure function single_h(p, theta, Mx, My, epsilon, Hfield) result(h)

@@ -1,81 +1,57 @@
-vmf90 : Vlasov solver for mean-field systems in Fortran 90 {#README}
-==========================================================
+vmf90 — Hamiltonian Mean-Field Vlasov library {#README}
+=====================================================
 
-Copyright © 2009-2015 Pierre de Buyl
+Copyright © 2009–2015 Pierre de Buyl
 
-vmf90 is a software for the numerical resolution of the Vlasov equation for 
-mean-field systems, currently the Hamiltonian Mean-Field model and the
-Colson-Bonifacio model for the free electron laser. vmf90 is based
-on the semi-Lagrangian method with cubic spline interpolation.
+vmf90 solves the Vlasov equation for the Hamiltonian Mean-Field model (HMF)
+and its external-field variant (HMFext). It uses a semi-Lagrangian method with
+cubic spline interpolation. The solver is available as `libhmf.so` with a C API
+and a Python wrapper.
 
-vmf90 is developed by Pierre de Buyl and is available under the [GNU General 
-Public License](http://www.gnu.org/licenses/gpl.html).
-The GNU General Public License is found in the file LICENSE.
-The homepage for vmf90 is <https://github.com/pdebuyl/vmf90>.
+vmf90 is developed by Pierre de Buyl and distributed under the
+[GNU General Public License](LICENSE). The original project is
+[vmf90 on GitHub](https://github.com/pdebuyl/vmf90).
 
-vmf90 is presented in P. de Buyl,
-[The vmf90 program for the numerical resolution of the Vlasov equation for mean-field systems ](http://dx.doi.org/10.1016/j.cpc.2014.03.004),
-Comp. Phys. Comm. (2014) **185**, 1822–1827 -
-[[arXiv:1310.0805]](http://arxiv.org/abs/1310.0805).
-Citations to this reference are recommended and appreciated if you use vmf90 to
-obtain scientific results.
-
+If you use vmf90 for scientific results, please cite P. de Buyl,
+[The vmf90 program for the numerical resolution of the Vlasov equation for mean-field systems](https://doi.org/10.1016/j.cpc.2014.03.004),
+*Computer Physics Communications* **185** (2014), 1822–1827.
 
 Requirements
 ------------
 
-* A Fortran 95 compiler.
-* The [HDF5](http://www.hdfgroup.org/HDF5/) library.
-
-To analyze the data, Python example scripts are provided. They require
-
-* [Python](http://python.org/).
-* The [NumPy](http://numpy.scipy.org/) library.
-* The [Matplotlib](http://matplotlib.sourceforge.net/) library.
-* The [h5py](http://www.h5py.org/) library.
+- GNU Make and gfortran to build the shared library on Linux.
+- Python 3.9 or later and NumPy for the Python wrapper and regression tests.
 
 Usage
 -----
 
-1. Make sure that the ``h5fc`` Fortran compiler script for HDF5 is properly set
-   up.
-2. Run the make command with the argument ``hmf``:
+Run `make` or `make hmf` to build `build/libhmf.so`. Run the example from the
+repository root, or add the repository to `PYTHONPATH`.
 
-       make hmf
+```python
+import numpy as np
+from hmf import HMF
 
-3. The build directory now contains an executable ``vmf90_hmf``.
-4. A ``HMF_in`` configuration file is required to set up the
-   simulation. Examples are found in the ``scripts`` directory. To copy one of
-   these examples, type:
+with HMF(nx=256, nv=512, vmax=2.5, dt=0.05, n_steps=10) as sim:
+    theta, p = sim.grid()
+    f0 = np.exp(-p[:, None] ** 2 / 2) * (1 + 0.2 * np.cos(theta))
+    sim.set_f(f0, normalization="auto")
 
-       cd build
-       cp ../scripts/HMF_in.resonances ./HMF_in
+    for i in range(1, 101):
+        sim.advance()
+        obs = sim.observables()
+        print(obs.time, obs.mx, obs.energy)
+        if i % 20 == 0:
+            f = sim.get_f()
+```
 
-7. A run is performed by executing ``vmf90_hmf``:
-
-       ./vmf90_hmf
-
-8. After a run is completed, the data is found in the file ``hmf.h5``. Examples
-   scripts on how to read these files in Python are found in the ``scripts``
-   directory. To display the total energy and the interaction and kinetic parts,
-   issue the following command (NumPy, h5py and Matplotlib are required):
-
-       ../scripts/show_vmf90.py hmf.h5 plot energy en_int en_kin
-
-To use the FEL program, the instructions are similar but "make hmf" becomes
-"make fel". Also, the program for the FEL is vmf90_fel and the parameters file
-for the FEL program is FEL_in.
+Run `make test` to verify the library, including the numerical regression
+against the legacy solver.
 
 Documentation
 -------------
 
-A doxygen-generated documentation is readily available by executing:
-
-    make doc
-
-from the main directory of vmf90. The index of the documentation is found at
-``doc/html/index.html``.
-
-Appropriate references to the algorithms are given in the documentation, as well
-as a full API documentation for the code and the Fortran modules.
-
+The [API guide](doc/index.md) covers the Python wrapper, the C interface,
+array layout, and diagnostic conventions. The C declarations are in
+[`include/hmf.h`](include/hmf.h). If Doxygen is installed, `make doc` builds
+the source documentation under `doc/html/`.

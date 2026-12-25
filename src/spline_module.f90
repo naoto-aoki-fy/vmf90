@@ -65,25 +65,26 @@ contains
   !! @param y Data array.
   !! @param dx Data spacing.
   !! @param y2 The resulting second derivative.
-  subroutine spline_natural(y, dx, y2)
+  !! @param work Preallocated interpolation workspace.
+  subroutine spline_natural(y, dx, y2, work)
     implicit none
     double precision, intent(in) :: y(:), dx
     double precision, intent(out) :: y2(size(y))
 
-    double precision, dimension(size(y)) :: y_prime, a,b,c
+    double precision, intent(inout) :: work(:,:)
     integer :: n
     n = size(y)
 
-    y_prime(2:n-1) = (y(3:n)-y(2:n-1))/dx - (y(2:n-1)-y(1:n-2))/dx
-    y_prime(1) = 0.d0
-    y_prime(n) = 0.d0
+    associate(y_prime => work(1:n,1), a => work(1:n,2), b => work(1:n,3), c => work(1:n,4))
+       y_prime(2:n-1) = (y(3:n)-y(2:n-1))/dx - (y(2:n-1)-y(1:n-2))/dx
+       y_prime(1) = 0.d0
+       y_prime(n) = 0.d0
 
-    a(2:n) = dx/6.d0
-    c(1:n-1) = dx/6.d0
-    b(2:n-1) = 2.d0*dx/3.d0
-    b(1) = b(2)
-    b(n) = b(n-1)
-    call tridiag(a,b,c,y2,y_prime)
+       a(2:n) = dx/6.d0
+       c(1:n-1) = dx/6.d0
+       b(:) = 2.d0*dx/3.d0
+       call tridiag(a,b,c,y2,y_prime)
+    end associate
 
   end subroutine spline_natural
 
@@ -94,38 +95,42 @@ contains
   !! @param y Data array.
   !! @param dx Data spacing.
   !! @param y2 The resulting second derivative.
-  subroutine spline_periodic(y,dx,y2)
+  !! @param work Preallocated interpolation workspace.
+  subroutine spline_periodic(y,dx,y2,work)
     implicit none
     double precision, intent(in) :: y(:), dx
     double precision, intent(out) :: y2(size(y))
 
-    double precision, dimension(size(y)) :: y_prime, u, z, a, b, c
+    double precision, intent(inout) :: work(:,:)
     double precision :: factor, alpha, beta, gamma
     integer :: n
     n = size(y)
 
-    y_prime(2:n-1) = (y(3:n)-y(2:n-1))/dx - (y(2:n-1)-y(1:n-2))/dx
-    y_prime(1) = (y(2)-y(1))/dx - (y(1)-y(n))/dx
-    y_prime(n) = (y(1)-y(n))/dx - (y(n)-y(n-1))/dx
+    associate(y_prime => work(1:n,1), a => work(1:n,2), b => work(1:n,3), c => work(1:n,4), &
+         u => work(1:n,5), z => work(1:n,6))
+       y_prime(2:n-1) = (y(3:n)-y(2:n-1))/dx - (y(2:n-1)-y(1:n-2))/dx
+       y_prime(1) = (y(2)-y(1))/dx - (y(1)-y(n))/dx
+       y_prime(n) = (y(1)-y(n))/dx - (y(n)-y(n-1))/dx
 
-    alpha = dx/6.d0
-    beta = alpha
-    gamma = -2.d0*dx/3.d0
-    a(1:n) = dx/6.d0
-    c(1:n) = dx/6.d0
-    b(1:n) = 2.d0*dx/3.d0
-    b(1) = b(1) - gamma
-    b(n) = b(n) - alpha*beta/gamma
-    call tridiag(a,b,c,y2,y_prime)
-    u = 0.d0 ; u(1) = gamma ; u(n) = alpha
-    a(1:n) = dx/6.d0
-    c(1:n) = dx/6.d0
-    b(1:n) = 2.d0*dx/3.d0
-    b(1) = b(1) - gamma
-    b(n) = b(n) - alpha*beta/gamma
-    call tridiag(a,b,c,z,u)
-    factor = ( y2(1)+ y2(n)*beta/gamma ) / (1.d0 + z(1) + z(n)*beta/gamma)
-    y2 = y2 - factor * z
+       alpha = dx/6.d0
+       beta = alpha
+       gamma = -2.d0*dx/3.d0
+       a(1:n) = dx/6.d0
+       c(1:n) = dx/6.d0
+       b(1:n) = 2.d0*dx/3.d0
+       b(1) = b(1) - gamma
+       b(n) = b(n) - alpha*beta/gamma
+       call tridiag(a,b,c,y2,y_prime)
+       u = 0.d0 ; u(1) = gamma ; u(n) = alpha
+       a(1:n) = dx/6.d0
+       c(1:n) = dx/6.d0
+       b(1:n) = 2.d0*dx/3.d0
+       b(1) = b(1) - gamma
+       b(n) = b(n) - alpha*beta/gamma
+       call tridiag(a,b,c,z,u)
+       factor = ( y2(1)+ y2(n)*beta/gamma ) / (1.d0 + z(1) + z(n)*beta/gamma)
+       y2 = y2 - factor * z
+    end associate
 
   end subroutine spline_periodic
 
@@ -144,7 +149,8 @@ contains
     integer :: i
     double precision :: my_a, my_b, my_c, my_d
 
-    i = floor(x/dx)+1
+    ! A coordinate just inside the upper boundary can round to the endpoint.
+    i = min(floor(x/dx)+1, size(y)-1)
     my_b = x/dx-dble(i-1)
     my_a = 1.d0-my_b
     my_c = (my_a**3-my_a)*dx**2/6.d0

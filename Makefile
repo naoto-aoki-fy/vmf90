@@ -15,19 +15,37 @@
 # You should have received a copy of the GNU General Public License
 # along with vmf90.  If not, see <http://www.gnu.org/licenses/>.
 
-build:
-	@mkdir build
+FC = gfortran
+FFLAGS = -O3
+PYTHON ?= python3
 
-hmf: | build 
-	make -C build -f ../scripts/Makefile $@ 
+LIBRARY = build/libhmf.so
+OBJECT_DIR = build/hmf
+OBJECTS = $(addprefix $(OBJECT_DIR)/,spline_module.o Vlasov_module.o HMF_module.o hmf_api.o)
 
-fel: | build
-	make -C build -f ../scripts/Makefile $@
+.PHONY: all hmf test clean doc
+all: hmf
+
+hmf: $(LIBRARY)
+
+$(OBJECT_DIR):
+	mkdir -p $@
+
+$(OBJECT_DIR)/%.o: src/%.f90 Makefile | $(OBJECT_DIR)
+	$(FC) $(FFLAGS) -fPIC -frecursive -J$(OBJECT_DIR) -I$(OBJECT_DIR) -c $< -o $@
+
+$(OBJECT_DIR)/Vlasov_module.o: $(OBJECT_DIR)/spline_module.o
+$(OBJECT_DIR)/HMF_module.o: $(OBJECT_DIR)/Vlasov_module.o
+$(OBJECT_DIR)/hmf_api.o: $(OBJECT_DIR)/HMF_module.o
+
+$(LIBRARY): $(OBJECTS) src/hmf.map
+	$(FC) $(LDFLAGS) -shared -Wl,--version-script=src/hmf.map -o $@ $(OBJECTS)
+
+test: hmf
+	$(PYTHON) -m unittest discover -s tests -v
 
 clean:
-	make -C build -f ../scripts/Makefile $@
+	rm -f $(LIBRARY) $(OBJECTS) $(OBJECT_DIR)/*.mod
 
 doc:
-	(cd doc ; doxygen doxy_conf)
-
-.PHONY: doc
+	cd doc && doxygen doxy_conf

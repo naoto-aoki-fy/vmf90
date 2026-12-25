@@ -2,9 +2,8 @@
 *.o
 *.mod
 .DS_Store?
+__pycache__/
 
-/src/runHMF
-/src/vmf90_version.h
 /build
 /dist
 /doc/html
