@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from decimal import Decimal, InvalidOperation, Overflow, ROUND_HALF_UP, localcontext
 import math
 from pathlib import Path
 import tempfile
@@ -24,11 +25,60 @@ class Rectangle(NamedTuple):
     density: float
 
 
-def grid_candidates(values, bounds):
+def parse_grid_counts(value):
+    """Parse one argument containing one or more integer grid counts."""
+    try:
+        return [int(count) for count in value.split(",")]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected comma-separated integers") from error
+
+
+def geometric_candidates(start, stop, ratio_text):
+    """Expand a geometric range using exact terms for the stopping test."""
+    try:
+        ratio = Decimal(ratio_text)
+    except InvalidOperation as error:
+        raise ValueError("range RATIO must be finite and positive") from error
+    if not ratio.is_finite() or ratio <= 0:
+        raise ValueError("range RATIO must be finite and positive")
+    if ratio == 1:
+        raise ValueError("range RATIO must not equal 1")
+    if start < 2 or stop < 1:
+        raise ValueError("geometric range START must be at least 2 and STOP must be positive")
+    if start < stop and ratio < 1:
+        raise ValueError("range RATIO must be greater than 1 for an ascending range")
+    if start > stop and ratio > 1:
+        raise ValueError("range RATIO must be less than 1 for a descending range")
+
+    lower, upper = sorted((start, stop))
+    term = Decimal(start)
+    ratio_digits = len(ratio.as_tuple().digits)
+    counts = []
+    with localcontext() as context:
+        context.prec = len(term.as_tuple().digits)
+        context.traps[Overflow] = False  # An overflowing term is beyond the range.
+        while lower <= term <= upper:
+            counts.append(int(term.to_integral_value(rounding=ROUND_HALF_UP)))
+            # Allow enough digits for an exact product before checking the bounds.
+            context.prec += ratio_digits
+            term *= ratio
+    return counts
+
+
+def grid_candidates(values, bounds, *, geometric=False):
     """Expand an inclusive range or return the explicit list."""
     if bounds is None:
         return values
-    start, stop, step = bounds
+    try:
+        start, stop = map(int, bounds[:2])
+    except ValueError as error:
+        raise ValueError("range START and STOP must be integers") from error
+    if geometric:
+        return geometric_candidates(start, stop, bounds[2])
+    try:
+        step = int(bounds[2])
+    except ValueError as error:
+        raise ValueError("range STEP must be an integer") from error
     if step == 0 or (stop - start) * step < 0:
         raise ValueError("range STEP must be nonzero and point from START toward STOP")
     return range(start, stop + (1 if step > 0 else -1), step)
@@ -197,14 +247,26 @@ def main(argv=None):
     from hmf import HMFError
     from run_wbic import add_sampling_argument, wbic_half_widths
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Grid count examples:
+  --n-theta 8,16,32
+  --n-theta-range 8 32 8
+  --n-theta-range 8 64 2 --n-theta-geometric
+  --n-p-range 64 8 0.5 --n-p-geometric
+  --n-p-range 8 61 1.5 --n-p-geometric
+""",
+    )
     for direction in ("theta", "p"):
         group = parser.add_mutually_exclusive_group(required=True)
-        group.add_argument(f"--n-{direction}", type=int, nargs="+", metavar="N",
-                           help="grid counts, with the baseline last")
-        group.add_argument(f"--n-{direction}-range", type=int, nargs=3,
-                           metavar=("START", "STOP", "STEP"),
-                           help="inclusive grid count range, with the baseline last")
+        group.add_argument(f"--n-{direction}", type=parse_grid_counts, metavar="N[,N,...]",
+                           help="comma-separated grid counts, with the baseline last")
+        group.add_argument(f"--n-{direction}-range", nargs=3,
+                           metavar=("START", "STOP", "STEP_OR_RATIO"),
+                           help="inclusive grid count range, with an integer step by default")
+        parser.add_argument(f"--n-{direction}-geometric", action="store_true",
+                            help=f"use a geometric ratio for --n-{direction}-range")
     parser.add_argument("--p-max", type=float, required=True, help="momentum domain half-width")
     add_sampling_argument(parser)
     parser.add_argument(
@@ -212,13 +274,17 @@ def main(argv=None):
         help="destination TSV file (default: evaluate_cell_average.csv or evaluate_point.csv)",
     )
     args = parser.parse_args(argv)
+    if args.n_theta_geometric and args.n_theta_range is None:
+        parser.error("--n-theta-geometric requires --n-theta-range")
+    if args.n_p_geometric and args.n_p_range is None:
+        parser.error("--n-p-geometric requires --n-p-range")
 
     try:
         if not math.isfinite(args.p_max) or args.p_max <= 0.0:
             raise ValueError("--p-max must be finite and positive")
+        theta_counts = grid_candidates(args.n_theta, args.n_theta_range, geometric=args.n_theta_geometric)
+        p_counts = grid_candidates(args.n_p, args.n_p_range, geometric=args.n_p_geometric)
         a, b = wbic_half_widths(ENERGY, MAGNETIZATION, args.p_max)
-        theta_counts = grid_candidates(args.n_theta, args.n_theta_range)
-        p_counts = grid_candidates(args.n_p, args.n_p_range)
         rows = []
         for vary, n_theta, n_p in evaluation_conditions(theta_counts, p_counts):
             try:

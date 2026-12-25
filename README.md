@@ -74,6 +74,32 @@ waterbag and writes a nine-column TSV. Its default filename is
 `evaluate_cell_average.csv` for cell-average sampling or `evaluate_point.csv`
 for point sampling. Use `--output` to supply a filename.
 
+Specify grid counts for each axis independently. Pass a single count or a
+comma-separated list in one argument to `--n-theta` or `--n-p`. Alternatively,
+pass `START STOP STEP` to `--n-theta-range` or `--n-p-range` for an arithmetic
+sequence. Add `--n-theta-geometric` or `--n-p-geometric` to the corresponding
+range to interpret its third argument as a common ratio. Use a finite ratio
+greater than 1 for ascending ranges or between 0 and 1 for descending ranges.
+
+| Grid count arguments | Generated counts |
+| --- | --- |
+| `--n-theta 8,16,32` | 8, 16, 32 |
+| `--n-theta-range 8 32 8` | 8, 16, 24, 32 |
+| `--n-theta-range 8 64 2 --n-theta-geometric` | 8, 16, 32, 64 |
+| `--n-p-range 64 8 0.5 --n-p-geometric` | 64, 32, 16, 8 |
+| `--n-p-range 8 61 1.5 --n-p-geometric` | 8, 12, 18, 27, 41, 61 |
+
+Geometric ranges check each term against the bounds before rounding it to the
+nearest integer, with ties rounded up. The last candidate on each axis sets
+the baseline, and each distinct count is evaluated once per axis.
+
+```bash
+python3 evaluate_wbic.py \
+    --n-theta-range 128 8192 2 --n-theta-geometric \
+    --n-p-range 128 8192 2 --n-p-geometric \
+    --p-max 4
+```
+
 Run `make test` to verify the library, including the numerical regression
 against the legacy solver.
 

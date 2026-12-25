@@ -40,6 +40,23 @@ class EvaluationTest(unittest.TestCase):
             with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, "range STEP"):
                 evaluation.grid_candidates(None, bounds)
 
+    def test_geometric_range_checks_unrounded_bounds_and_rounds_half_up(self):
+        for bounds, counts in [
+            ((8, 64, "2"), [8, 16, 32, 64]),
+            ((64, 8, "0.5"), [64, 32, 16, 8]),
+            ((8, 61, "1.5"), [8, 12, 18, 27, 41, 61]),
+            ((25, 3, "0.5"), [25, 13, 6, 3]),
+            ((8, 20, "2.51"), [8]),
+            ((64, 8, "0.124"), [64]),
+            ((8, 16, "2.00000000000000000000000000000000000001"), [8]),
+            ((8, 9, "1.06249999999999999999999999999999999999"), [8, 8]),
+            ((8, 64, "1e1000000"), [8]),
+            ((64, 8, "1e-1000000"), [64]),
+            ((8, 8, "0.5"), [8]),
+        ]:
+            with self.subTest(bounds=bounds):
+                self.assertEqual(evaluation.grid_candidates(None, bounds, geometric=True), counts)
+
     def test_mixed_cli_sweep_evaluates_baseline_once_and_releases_each_solver(self):
         close = HMF.close
         with tempfile.TemporaryDirectory() as directory:
@@ -50,7 +67,7 @@ class EvaluationTest(unittest.TestCase):
                 patch.object(HMF, "close", autospec=True, side_effect=close) as close_solver,
             ):
                 evaluation.main([
-                    "--n-theta", "8", "9", "16", "16",
+                    "--n-theta", "8,9,16,16",
                     "--n-p-range", "8", "13", "2", "--p-max", "4", "--output", str(path),
                 ])
             expected = [
@@ -82,6 +99,32 @@ class EvaluationTest(unittest.TestCase):
             if row["vary"] == "n-p":
                 self.assertAlmostEqual(float(row["w2_theta"]), float(baseline["w2_theta"]), places=14)
 
+    def test_cli_selects_range_type_independently_and_deduplicates_rounded_counts(self):
+        cases = [
+            (
+                ["--n-theta-geometric", "--n-theta-range", "8", "10", "1.05",
+                 "--n-p-range", "12", "8", "-2"],
+                [("baseline", 10, 8), ("n-theta", 9, 8), ("n-theta", 8, 8),
+                 ("n-p", 10, 10), ("n-p", 10, 12)],
+            ),
+            (
+                ["--n-theta-range", "8", "16", "4",
+                 "--n-p-range", "64", "8", "0.5", "--n-p-geometric"],
+                [("baseline", 16, 8), ("n-theta", 12, 8), ("n-theta", 8, 8),
+                 ("n-p", 16, 16), ("n-p", 16, 32), ("n-p", 16, 64)],
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "wbic.tsv"
+            for cli_args, expected in cases:
+                with self.subTest(args=cli_args):
+                    evaluation.main([*cli_args, "--p-max", "4", "--output", str(output)])
+                    with output.open(newline="") as stream:
+                        rows = csv.DictReader(stream, delimiter="\t")
+                        conditions = [(row["vary"], int(row["n_theta"]), int(row["n_p"]))
+                                      for row in rows]
+                    self.assertEqual(conditions, expected)
+
     def test_default_output_filename_identifies_sampling_method(self):
         for sampling, filename in [([], "evaluate_cell_average.csv"),
                                    (["--sampling", "point"], "evaluate_point.csv")]:
@@ -90,15 +133,38 @@ class EvaluationTest(unittest.TestCase):
                 self.assertEqual(write.call_args.args[0], Path(filename))
 
     def test_invalid_condition_preserves_existing_output_and_leaves_no_new_output(self):
+        explicit_p = ["--n-p", "9", "--p-max", "4"]
+        explicit_theta = ["--n-theta", "16", "--p-max", "4"]
         cases = [
-            (["--sampling", "point", "--n-theta", "3", "16", "--n-p", "9", "--p-max", "4"],
+            (["--sampling", "point", "--n-theta", "3,16", *explicit_p],
              "contains no grid points"),
-            (["--n-theta", "1", "16", "--n-p", "9", "--p-max", "4"], "at least 2"),
+            (["--n-theta", "1,16", *explicit_p], "at least 2"),
             (["--n-theta", "16", "--n-p", "9", "--p-max", "nan"], "finite and positive"),
             (["--n-theta", "16", "--n-p", "9", "--p-max", "1"], "exceeds the momentum domain"),
-            (["--n-theta", "16", "--n-theta-range", "8", "16", "2",
-              "--n-p", "9", "--p-max", "4"], "not allowed"),
+            (["--n-theta", "16", "--n-theta-range", "8", "16", "2", *explicit_p], "not allowed"),
+            (["--n-theta", "8", "16", *explicit_p], "unrecognized arguments: 16"),
+            (["--n-p", "8", "16", *explicit_theta], "unrecognized arguments: 16"),
+            (["--n-theta-range", "8.5", "16", "2", *explicit_p], "START and STOP must be integers"),
+            (["--n-theta-range", "8", "16", "1.5", *explicit_p], "STEP must be an integer"),
+            (["--n-theta", "16", "--n-theta-geometric",
+              "--n-p-range", "8", "16", "2", "--p-max", "4"],
+             "--n-theta-geometric requires --n-theta-range"),
+            (["--n-theta-range", "8", "16", "2", "--n-p-geometric", *explicit_p],
+             "--n-p-geometric requires --n-p-range"),
+            (["--n-theta-range", "8", "16", "0.5", "--n-theta-geometric", *explicit_p],
+             "greater than 1 for an ascending range"),
+            (["--n-p-range", "16", "8", "2", "--n-p-geometric", *explicit_theta],
+             "less than 1 for a descending range"),
+            (["--n-p-range", "8", "8", "1", "--n-p-geometric", *explicit_theta],
+             "must not equal 1"),
+            (["--n-p-range", "8", "0", "0.5", "--n-p-geometric", *explicit_theta],
+             "STOP must be positive"),
         ]
+        cases.extend((["--n-theta", value, *explicit_p], "expected comma-separated integers")
+                     for value in ("", "8,", ",8", "8,,16", "8,foo", "8,16.5"))
+        cases.extend((["--n-p-range", "8", "16", ratio, "--n-p-geometric", *explicit_theta],
+                      "RATIO must be finite and positive")
+                     for ratio in ("0", "-0.5", "NaN", "sNaN", "Infinity", "abc"))
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "wbic.tsv"
             for cli_args, message in cases:
