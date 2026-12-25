@@ -4,6 +4,7 @@ import importlib.util
 import io
 import math
 from pathlib import Path
+import re
 import shutil
 import tempfile
 from threading import Barrier, Event, Lock
@@ -356,9 +357,15 @@ class TransportTest(unittest.TestCase):
             prefix = root / "convergence"
             run.main(["--dt", ".05,.1", "--n-theta", "8,16", "--n-p", "9,17",
                       "--p-max", "2,4", "--output", str(results), "--t-eval", "0"])
-            plot.main([str(results), "--output", str(prefix), "--ot-refine", "2"])
-            rows = read_tsv(prefix.with_suffix(".tsv"))
+            with (contextlib.redirect_stderr(io.StringIO()) as stderr,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                plot.main([str(results), "--output", str(prefix), "--ot-refine", "2"])
+            tsv_path = prefix.with_suffix(".tsv")
+            rows = read_tsv(tsv_path)
             self.assertEqual(len(rows), 8)
+            self.assertEqual(stdout.getvalue(), "")
+            logs = iter(stderr.getvalue().splitlines())
+            self.assertEqual(next(logs), "Running 4 series with 8 comparisons (grid refinement=2)")
             references = {row["series"]: row for row in rows if row["is_reference"] == "True"}
             self.assertEqual(float(references["dt"]["dt"]), .05)
             self.assertEqual(int(references["n_theta"]["n_theta"]), 16)
@@ -367,13 +374,113 @@ class TransportTest(unittest.TestCase):
             self.assertTrue(all(float(row["w2"]) == 0 for row in references.values()))
             self.assertTrue(all(int(row["ot_grid_points"]) == 32 * 33 for row in rows))
             namespace = "{http://www.w3.org/2000/svg}"
+            completed = 0
             for series, (suffix, _) in plot.PLOTS.items():
-                svg = ET.parse(Path(f"{prefix}_{suffix}.svg"))
+                self.assertEqual(next(logs),
+                                 f'[SERIES] series={series} grid=32x33 baseline={references[series]["file"]}')
+                for row in (row for row in rows if row["series"] == series):
+                    completed += 1
+                    self.assertEqual(next(logs), f'[START] comparison={completed}/8 series={series} '
+                                                 f'{series}={row[series]} file={row["file"]}')
+                    if row["is_reference"] == "True":
+                        self.assertRegex(next(logs), rf"^\[DONE\] completed={completed}/8 W₂=0 elapsed=\d+\.\d+s "
+                                                     r"\(baseline identity, solve and verification skipped\)$")
+                    else:
+                        self.assertEqual(next(logs), "[SOLVE] Starting optimal transport solve with "
+                                                     f'target_points={row["source_points"]} '
+                                                     f'baseline_points={row["reference_points"]}')
+                        self.assertRegex(next(logs), r"^\[VERIFY\] Starting optimality verification after solve=\d+\.\d+s$")
+                        self.assertRegex(next(logs), rf"^\[DONE\] completed={completed}/8 W₂=\S+ elapsed=\d+\.\d+s$")
+                svg_path = Path(f"{prefix}_{suffix}.svg")
+                png_path = Path(f"{prefix}_{suffix}.png")
+                self.assertEqual(next(logs), f"[PLOT] Saved SVG {svg_path} and PNG {png_path}")
+                svg = ET.parse(svg_path)
                 grid = svg.find(f'{namespace}g[@class="grid"]')
                 self.assertEqual(grid.get("data-x-scale"), "logarithmic")
                 self.assertEqual(grid.get("data-y-scale"), "linear" if series == "dt" else "logarithmic")
                 self.assertEqual(len(svg.findall(f".//{namespace}circle")), 2 if series == "dt" else 1)
-                self.assertTrue(Path(f"{prefix}_{suffix}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertTrue(png_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertRegex(next(logs), r"^Processed 8/8 comparisons with 0 failures in \d+\.\d+s\. TSV: "
+                                         rf"{re.escape(str(tsv_path))}$")
+            self.assertEqual(list(logs), [])
+
+    @unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert is unavailable")
+    def test_cli_reports_comparison_failures_before_starting_next_comparison(self):
+        import deblais
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            results = root / "results"
+            prefix = root / "convergence"
+            with contextlib.redirect_stderr(io.StringIO()):
+                run.main([*SWEEP, "--output", str(results), "--t-eval", "0"])
+            solve = deblais.solve
+            certify = deblais.certify
+            stderr = io.StringIO()
+            files_by_dt = {float(row["dt"]): row["file"] for row in read_tsv(results / run.MANIFEST)}
+            solve_failure = f"[ERROR] series=dt file={files_by_dt[.025]}: solve error: simulated solve failure"
+            verify_failure = (f"[ERROR] series=dt file={files_by_dt[.05]}: verification error: "
+                              "simulated verification failure")
+
+            def solve_with_failure(*args, **kwargs):
+                logs = stderr.getvalue().splitlines()
+                self.assertTrue(logs[-1].startswith("[SOLVE]"))
+                if "comparison=2/7" in logs[-2]:
+                    raise RuntimeError("simulated solve failure")
+                self.assertIn(solve_failure, logs)
+                if "comparison=4/7" in logs[-2]:
+                    self.assertIn(verify_failure, logs)
+                return solve(*args, **kwargs)
+
+            def certify_with_failure(*args, **kwargs):
+                logs = stderr.getvalue().splitlines()
+                self.assertTrue(logs[-1].startswith("[VERIFY]"))
+                if "comparison=3/7" in logs[-3]:
+                    raise RuntimeError("simulated verification failure")
+                return certify(*args, **kwargs)
+
+            with (patch.object(deblais, "solve", side_effect=solve_with_failure),
+                  patch.object(deblais, "certify", side_effect=certify_with_failure),
+                  contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()) as stdout,
+                  self.assertRaises(SystemExit) as error):
+                plot.main([str(results), "--output", str(prefix)])
+            self.assertEqual(error.exception.code, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            logs = stderr.getvalue().splitlines()
+            self.assertEqual([line for line in logs if line.startswith("[ERROR]")], [solve_failure, verify_failure])
+            self.assertEqual(sum(line.startswith("[START]") for line in logs), 7)
+            self.assertEqual(sum(line.startswith("[SOLVE]") for line in logs), 3)
+            self.assertEqual(sum(line.startswith("[VERIFY]") for line in logs), 2)
+            self.assertEqual(sum(line.startswith("[DONE]") for line in logs), 5)
+            self.assertTrue(any(line.startswith("[DONE] completed=7/7 ") for line in logs))
+            tsv_path = prefix.with_suffix(".tsv")
+            self.assertRegex(logs[-1], r"^Processed 7/7 comparisons with 2 failures in \d+\.\d+s\. TSV: "
+                                       rf"{re.escape(str(tsv_path))}$")
+            rows = read_tsv(tsv_path)
+            self.assertEqual(len(rows), 7)
+            self.assertEqual([row["status"] for row in rows if row["optimal"] == "False"],
+                             ["solve error: simulated solve failure", "verification error: simulated verification failure"])
+
+    @unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert is unavailable")
+    def test_cli_reports_missing_comparison_file_once_and_preserves_fatal_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prefix = root / "convergence"
+            with contextlib.redirect_stderr(io.StringIO()):
+                run.main([*SWEEP, "--output", directory, "--t-eval", "0"])
+            missing = root / next(row["file"] for row in read_tsv(root / run.MANIFEST) if float(row["dt"]) == .025)
+            missing.unlink()
+            with (contextlib.redirect_stderr(io.StringIO()) as stderr,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout, self.assertRaises(SystemExit) as error):
+                plot.main([directory, "--output", str(prefix)])
+            self.assertEqual(error.exception.code, 2)
+            self.assertEqual(stdout.getvalue(), "")
+            logs = stderr.getvalue().splitlines()
+            self.assertEqual(logs[-2], f"[START] comparison=2/7 series=dt dt=0.025 file={missing.name}")
+            self.assertTrue(logs[-1].startswith(f"[ERROR] {missing.name}: "))
+            self.assertIn("No such file or directory", logs[-1])
+            self.assertEqual(sum(line.startswith("[ERROR]") for line in logs), 1)
+            self.assertFalse(prefix.with_suffix(".tsv").exists())
 
 
 if __name__ == "__main__":

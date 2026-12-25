@@ -8,13 +8,12 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 from time import perf_counter
 
 import numpy as np
 
 from plot_wbic import render_chart
-from run_convergence import GRID_COUNTS, MANIFEST, MANIFEST_COLUMNS, SERIES, write_tsv
+from run_convergence import GRID_COUNTS, MANIFEST, MANIFEST_COLUMNS, SERIES, log, write_tsv
 from run_wbic import cell_edges
 
 
@@ -62,6 +61,10 @@ class Cloud:
     weights: np.ndarray
     uncorrected_mass: float
     negative_mass: float
+
+
+class ComparisonError(ValueError):
+    """An input distribution could not be loaded for comparison."""
 
 
 def read_manifest(directory):
@@ -179,11 +182,11 @@ def load_cloud(directory, row, grid):
         with np.load(directory / row["file"], allow_pickle=False) as data:
             return point_cloud(data["f"], source, grid)
     except (OSError, ValueError, KeyError) as error:
-        raise ValueError(f'{row["file"]}: {error}') from error
+        raise ComparisonError(f'{row["file"]}: {error}') from error
 
 
-def transport(source, reference, *, initial=False):
-    """Solve and certify a squared Euclidean transport problem."""
+def transport(source, reference, *, initial=False, on_progress=None):
+    """Solve and certify squared Euclidean transport, optionally logging each stage."""
     import deblais
 
     args = (source.points, reference.points, source.weights, reference.weights)
@@ -192,12 +195,17 @@ def transport(source, reference, *, initial=False):
         # With zero decomposition sweeps, deblais uses a multiscale start.
         # Its small coarsest problem helps when evolution adds diffuse tails.
         options.update(method="decomposition", sweeps=0, min_size=64)
+    if on_progress is not None:
+        on_progress(f"[SOLVE] Starting optimal transport solve with target_points={source.weights.size} "
+                    f"baseline_points={reference.weights.size}")
     started = perf_counter()
     try:
         plan = deblais.solve(*args, p=2, options=options)
     except (ValueError, RuntimeError, FloatingPointError) as error:
         return dict(solve_seconds=perf_counter() - started, optimal=False, status=f"solve error: {error}")
     solve_seconds = perf_counter() - started
+    if on_progress is not None:
+        on_progress(f"[VERIFY] Starting optimality verification after solve={solve_seconds:.1f}s")
     started = perf_counter()
     try:
         certificate = deblais.certify(plan, *args, p=2, all_pairs=True)
@@ -216,11 +224,18 @@ def transport(source, reference, *, initial=False):
     )
 
 
-def evaluate_series(directory, series, rows, refinement):
+def evaluate_series(directory, series, rows, refinement, *, on_progress=None, offset=0, total=None):
+    """Yield comparisons in parameter order, optionally reporting progress across series."""
     grid = series_grid(rows, refinement)
     reference_row = (min if series == "dt" else max)(rows, key=lambda row: row[series])
+    if on_progress is not None:
+        total = offset + len(rows) if total is None else total
+        on_progress(f'[SERIES] series={series} grid={grid.n_theta}x{grid.n_p} baseline={reference_row["file"]}')
     reference = load_cloud(directory, reference_row, grid)
-    for row in sorted(rows, key=lambda row: row[series]):
+    for index, row in enumerate(sorted(rows, key=lambda row: row[series]), offset + 1):
+        if on_progress is not None:
+            on_progress(f'[START] comparison={index}/{total} series={series} {series}={row[series]} file={row["file"]}')
+            started = perf_counter()
         is_reference = row is reference_row
         if is_reference:
             source = reference
@@ -230,13 +245,20 @@ def evaluate_series(directory, series, rows, refinement):
                           local_mass_residual=0.0, status="reference identity")
         else:
             source = load_cloud(directory, row, grid)
-            result = transport(source, reference, initial=float(row["t_eval"]) == 0.0)
+            result = transport(source, reference, initial=float(row["t_eval"]) == 0.0, on_progress=on_progress)
         metadata = {name: row[name] for name in MANIFEST_COLUMNS}
         metadata.update(series=series, reference_file=reference_row["file"], is_reference=is_reference,
                         uncorrected_mass=source.uncorrected_mass, negative_mass=source.negative_mass,
                         ot_n_theta=grid.n_theta, ot_n_p=grid.n_p, ot_grid_points=grid.n_theta * grid.n_p,
                         ot_refine=refinement, source_points=source.weights.size,
                         reference_points=reference.weights.size)
+        if on_progress is not None:
+            if result["optimal"]:
+                skipped = " (baseline identity, solve and verification skipped)" if is_reference else ""
+                on_progress(f'[DONE] completed={index}/{total} W₂={result["w2"]:.9g} '
+                            f'elapsed={perf_counter() - started:.1f}s{skipped}')
+            else:
+                on_progress(f'[ERROR] series={series} file={row["file"]}: {result["status"]}')
         yield dict(metadata, **result)
 
 
@@ -252,8 +274,11 @@ def plot_series(prefix, converter, series, rows):
                          x_values=[row[series] for row in rows])
     svg = chart.encode("utf-8")
     png = subprocess.run([converter], input=svg, stdout=subprocess.PIPE, check=True).stdout
-    Path(f"{prefix}_{suffix}.svg").write_bytes(svg)
-    Path(f"{prefix}_{suffix}.png").write_bytes(png)
+    svg_path = Path(f"{prefix}_{suffix}.svg")
+    png_path = Path(f"{prefix}_{suffix}.png")
+    svg_path.write_bytes(svg)
+    png_path.write_bytes(png)
+    return svg_path, png_path
 
 
 def main(argv=None):
@@ -264,27 +289,38 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.ot_refine < 1:
         parser.error("--ot-refine must be a positive integer")
+    started = perf_counter()
     try:
         converter = shutil.which("rsvg-convert")
         if converter is None:
             raise ValueError("rsvg-convert is required to write PNG files")
         series_rows = read_manifest(args.input)
+        total = sum(len(rows) for rows in series_rows.values())
+        log(f"Running {len(series_rows)} series with {total} comparisons (grid refinement={args.ot_refine})")
         args.output.parent.mkdir(parents=True, exist_ok=True)
         results = []
         failed = 0
         for series, rows in series_rows.items():
-            comparisons = list(evaluate_series(args.input, series, rows, args.ot_refine))
-            results.extend(comparisons)
-            for row in comparisons:
+            comparisons = []
+            for row in evaluate_series(args.input, series, rows, args.ot_refine,
+                                       on_progress=log, offset=len(results), total=total):
+                comparisons.append(row)
                 if not row["optimal"]:
                     failed += 1
-                    print(f'{series} {row["file"]}: {row["status"]}', file=sys.stderr)
-            plot_series(args.output, converter, series, comparisons)
-        write_tsv(Path(f"{args.output}.tsv"), RESULT_COLUMNS, results)
+            results.extend(comparisons)
+            svg_path, png_path = plot_series(args.output, converter, series, comparisons)
+            log(f"[PLOT] Saved SVG {svg_path} and PNG {png_path}")
+        tsv_path = Path(f"{args.output}.tsv")
+        write_tsv(tsv_path, RESULT_COLUMNS, results)
+        log(f"Processed {len(results)}/{total} comparisons with {failed} failures "
+            f"in {perf_counter() - started:.1f}s. TSV: {tsv_path}")
+    except ComparisonError as error:
+        log(f"[ERROR] {error}")
+        parser.exit(2)
     except (ValueError, OSError, csv.Error, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     if failed:
-        parser.exit(1, f"{failed} comparison(s) did not produce a certified W₂. See {args.output}.tsv.\n")
+        parser.exit(1)
 
 
 if __name__ == "__main__":
