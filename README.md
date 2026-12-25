@@ -45,6 +45,25 @@ with HMF(nx=256, nv=512, vmax=2.5, dt=0.05, n_steps=10) as sim:
             f = sim.get_f()
 ```
 
+Run the standard HMF model from a waterbag initial condition with
+
+```bash
+python3 run_wbic.py \
+    --n-theta 320 \
+    --n-p 465 \
+    --p-max 4.0 \
+    --e 0.65 \
+    --m0 0.95 \
+    --dt 0.05 \
+    --output-steps 4
+```
+
+The script prints tab-separated observations at model time zero and every four
+integration steps in this example. Press Ctrl+C to stop. The measured initial
+energy and magnetization can differ from the requested values because the
+waterbag is sampled on the grid without edge weights. Angle unwrapping assumes
+the magnetization rotates by less than half a turn in one integration step.
+
 Run `make test` to verify the library, including the numerical regression
 against the legacy solver.
 
