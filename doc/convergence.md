@@ -65,8 +65,9 @@ The cost is the squared Euclidean distance between points
 distribution. It captures dependence between angle and momentum and treats
 points on either side of the angular seam as neighbors.
 
-The script uses float64 real flows with the multiscale method of
-`deblais.solve(..., p=2)` and checks the plan with
+The script uses float64 real flows in `deblais.solve(..., p=2)`. It uses
+automatic method selection for initial distributions and a multiscale start
+with zero decomposition sweeps for evolved distributions. It checks the plan with
 `deblais.certify(..., p=2, all_pairs=True)`. A distance is
 reported as the square root of the plan's cost when the solver reports
 optimal status and the certificate passes at tolerance `1e-9`. The
@@ -98,8 +99,8 @@ initial waterbag parameters, `p_max = 4`, and no evaluation grid refinement.
 
 | Workload | Solve | Verify | Peak resident memory |
 | --- | ---: | ---: | ---: |
-| Initial 160×465 versus 320×465, two threads | 3.72 s | 0.14 s | 78 MiB |
-| Evolved 320×465 at `t = 1`, `dt = 0.05` versus `0.025`, four threads | 189 s | 17 s | 198 MiB |
+| Initial 160×465 versus 320×465, two threads | 1.64 s | 0.035 s | 80 MiB |
+| Evolved 320×465 at `t = 1`, `dt = 0.05` versus `0.025`, four threads | 65.5 s | 9.5 s | 204 MiB |
 
 The evolved comparison retained 80,743 and 80,613 positive points and
 certified a distance of approximately 0.003381. The run script generated

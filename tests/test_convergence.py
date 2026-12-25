@@ -123,8 +123,8 @@ class RemapTest(unittest.TestCase):
 
     def test_uniform_density_matches_on_different_grids_and_refinements(self):
         def uniform(grid):
-            f = np.ones((grid.n_p, grid.n_theta))
-            f[[0, -1]] = 0.5
+            f = np.full((grid.n_p, grid.n_theta), 0.3)
+            f[[0, -1]] *= 0.5
             return f
 
         coarse, fine = plot.Grid(4, 3, 2), plot.Grid(6, 5, 2)

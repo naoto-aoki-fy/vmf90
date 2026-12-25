@@ -158,9 +158,11 @@ def point_cloud(f, source, target):
     peak = masses.max()
     if peak <= 0 or not math.isfinite(total) or not math.isfinite(negative):
         raise ValueError("the distribution must have finite diagnostics and positive clipped mass")
-    # The source scale, cell areas and probability normalization are global
-    # factors. Apply the probability normalization after the linear transfer.
-    moved = transfer_mass(masses / peak, source, target)
+    # Keep densities in range before reconstruction without rounding each mass
+    # through an extra division. The global scale cancels in normalization.
+    _, exponent = math.frexp(peak)
+    np.ldexp(masses, -exponent, out=masses)
+    moved = transfer_mass(masses, source, target)
     j, i = np.nonzero(moved > 0.0)
     theta = -math.pi + i * target.dtheta
     p = -target.p_max + j * target.dp
@@ -180,18 +182,19 @@ def load_cloud(directory, row, grid):
         raise ValueError(f'{row["file"]}: {error}') from error
 
 
-def transport(source, reference):
+def transport(source, reference, *, initial=False):
     """Solve and certify a squared Euclidean transport problem."""
     import deblais
 
     args = (source.points, reference.points, source.weights, reference.weights)
+    options = {"flows": "real"}
+    if not initial:
+        # With zero decomposition sweeps, deblais uses a multiscale start.
+        # Its small coarsest problem helps when evolution adds diffuse tails.
+        options.update(method="decomposition", sweeps=0, min_size=64)
     started = perf_counter()
     try:
-        # A small multiscale starting problem avoids expensive decomposition
-        # sweeps for the highly concentrated WBIC measures.
-        plan = deblais.solve(*args, p=2, options={
-            "flows": "real", "method": "multiscale", "min_size": 64,
-        })
+        plan = deblais.solve(*args, p=2, options=options)
     except (ValueError, RuntimeError, FloatingPointError) as error:
         return dict(solve_seconds=perf_counter() - started, optimal=False, status=f"solve error: {error}")
     solve_seconds = perf_counter() - started
@@ -227,7 +230,7 @@ def evaluate_series(directory, series, rows, refinement):
                           local_mass_residual=0.0, status="reference identity")
         else:
             source = load_cloud(directory, row, grid)
-            result = transport(source, reference)
+            result = transport(source, reference, initial=float(row["t_eval"]) == 0.0)
         metadata = {name: row[name] for name in MANIFEST_COLUMNS}
         metadata.update(series=series, reference_file=reference_row["file"], is_reference=is_reference,
                         uncorrected_mass=source.uncorrected_mass, negative_mass=source.negative_mass,
