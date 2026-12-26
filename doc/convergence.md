@@ -65,44 +65,120 @@ The cost is the squared Euclidean distance between points
 distribution. It captures dependence between angle and momentum and treats
 points on either side of the angular seam as neighbors.
 
-The script uses float64 real flows in `deblais.solve(..., p=2)`. It uses
-automatic method selection for initial distributions and a multiscale start
-with zero decomposition sweeps for evolved distributions. It checks the plan with
-`deblais.certify(..., p=2, all_pairs=True)`. A distance is
-reported as the square root of the plan's cost when the solver reports
-optimal status and the certificate passes at tolerance `1e-9`. The
-reference's zero follows directly from its identity coupling.
+### Solver setup
+
+MultiScaleOT 0.3.8 uses C++ and Eigen for its sparse transport kernels. On
+Rocky Linux 9 with an existing Python 3.12 virtual environment, install the
+system headers and then build into that environment. The build also needs
+G++, CMake, and Make.
+
+```bash
+sudo dnf --enablerepo=crb install python3.12-devel eigen3-devel
+uv pip install --python .venv/bin/python3.12 scipy setuptools wheel
+uv pip install --python .venv/bin/python3.12 --no-build-isolation MultiScaleOT==0.3.8
+```
+
+See the [MultiScaleOT installation guide](https://bernhard-schmitzer.github.io/MultiScaleOT/build/html/installation.html).
+
+### Pruning and precision
+
+For the common evaluation grid, the minimum spacing between distinct points
+is `h = min(2*sin(pi/n_theta), dp)`. The diameter is bounded by
+`D = hypot(2, 2*p_max)`. With unit masses, total variation `TV` is half the L¹
+difference on that grid. At least `TV` mass must travel between distinct
+points, so `L = h*sqrt(TV)` is a lower bound on W₂. Identical masses on the
+shared grid give W₂ = 0 by the identity coupling.
+
+The code removes the smallest positive masses on each side up to a per-side
+mass budget of `(0.05 * ot_rtol * L / D)**2` and normalizes the remaining
+weights. Removing mass `δ` and renormalizing leaves total variation `δ`
+from the original distribution, so a coupling can move that amount at cost
+at most `D**2` per unit mass. Applying the triangle inequality for W₂ on both
+sides bounds the absolute distance change by
+`D * (sqrt(δ_source) + sqrt(δ_reference))`, at most `0.1 * ot_rtol * L`.
+
+MultiScaleOT builds adaptive trees for the retained point clouds and solves
+balanced Sinkhorn problems over sparse kernels from coarse to fine. Centers
+and radii are tightened using the occupied descendants. Larger
+layers accelerate balancing with damped Newton updates of the same entropic
+dual on the sparse support. The updates use the target tree to precondition
+the sparse linear solve. The refined duals are projected before the first
+finest-grid solve at `epsilon = h**2 / 4`. A lifted nearest-neighbor search
+accelerates this projection on the largest supports. Subsequent
+stages halve `epsilon` and reuse the dual potentials. Each estimate is the
+square root of `getScoreTransportCost()`. A stage must satisfy the L¹ mass
+residual tolerance `min(1e-6, 0.01 * ot_rtol)` on both sides. The comparison
+stops when `abs(current - previous) / current <= ot_rtol`, with a maximum of
+eight stages. **Successive estimates can agree to the specified tolerance
+while both differ from the true W₂ by more than that tolerance.** The
+pruning bound applies to the effect of pruning alone.
+
+### Output
 
 `convergence.tsv` repeats the snapshot metadata for each series membership.
-It includes the reference file, the signed total and unsigned negative mass,
-the evaluation-grid dimensions, the positive point counts on each side,
-the solve and verification times in seconds, and the certificate status.
-`primal_dual_gap` is the gap relative to the primal objective when positive.
-`strict_gap` includes a bound on the cost of repairing mass residuals.
-`mass_residual` is the largest residual relative to the total
-mass on the corresponding side. `local_mass_residual` is the solver's
-pointwise residual diagnostic. An unsuccessful comparison has a blank
-distance and is omitted from the plot. The command returns a nonzero exit
-status after writing the diagnostics and plots if any comparison fails.
+It records the reference file, signed total mass and unsigned negative mass,
+and the evaluation-grid dimensions. `source_points` and `reference_points`
+count positive weights before pruning. `source_points_after_pruning` and
+`reference_points_after_pruning` count retained weights. `solve_seconds`
+includes pruning, the solver, and the residual checks.
 
-The horizontal axis is logarithmic. The vertical axis is logarithmic with the
-reference omitted unless a non-reference distance is zero, in which case the
-vertical axis is linear and includes the reference.
+| Field | Meaning |
+| --- | --- |
+| `w2` | Approximate W₂ for a successful comparison |
+| `ot_rtol` | Requested relative tolerance |
+| `ot_epsilon` | Final attempted ε |
+| `ot_stages` | Number of stages attempted, zero for identical distributions |
+| `relative_change` | Relative change to the preceding estimate, when available |
+| `mass_residual` | Maximum of the two final L¹ marginal residuals, when available |
+| `pruning_error_bound` | Absolute distance-error bound from pruning |
+| `last_estimate` | Most recent estimate that passed the mass residual check |
+| `converged` | Whether the comparison met its stopping conditions |
+| `status` | Comparison outcome or reason for failure |
 
-See the [deblais 2.3.0 documentation](https://pypi.org/project/deblais/2.3.0/)
-for the transport solver and certificate API.
+Each stage logs ε, its W₂ estimate, the relative change, and elapsed time to
+standard error. A failed comparison leaves `w2` blank and is omitted from
+the plot. The command completes the remaining comparisons and writes the
+TSV and four SVG/PNG pairs before returning exit status 1.
 
-## Timing checks
+The horizontal axis is logarithmic. The vertical axis shows approximate W₂
+on a logarithmic scale with the reference omitted unless a non-reference
+distance is zero, in which case the axis is linear and includes the reference.
 
-Measurements used Python 3.12.16, NumPy 2.5.5, deblais 2.3.0, the default
-initial waterbag parameters, `p_max = 4`, and no evaluation grid refinement.
+## Benchmarks
 
-| Workload | Solve | Verify | Peak resident memory |
+The 320×465 benchmark compares snapshots at `t = 1`, `p_max = 4`, and
+`dt = 0.05` versus `0.025` with 80,743 and 80,613 positive weights. The exact
+control run reproduced W₂ = 0.0033809840084, with 79.8 s to solve and 8.0 s to
+verify on four threads, and 205 MiB peak resident memory.
+
+The MultiScaleOT runs used Python 3.12.16, NumPy 2.5.5, SciPy 1.18.1, one
+OpenBLAS thread, and the default evaluation grid on an Intel Core i7-6700K.
+The comparison times are elapsed times from runs that overlapped with other
+validation jobs. Peak resident memory covers the plot command, including
+reading snapshots and writing output.
+
+| `--ot-rtol` | Approximate W₂ | Absolute error | Relative error | Stages | Comparison time | Peak RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.1 | 0.00338232283 | 1.339 × 10⁻⁶ | 0.0396% | 3 | 49.4 s | 182 MiB |
+| 0.05 | 0.00338229163 | 1.308 × 10⁻⁶ | 0.0387% | 3 | 35.2 s | 184 MiB |
+| 0.01 | 0.00338231494 | 1.331 × 10⁻⁶ | 0.0394% | 3 | 64.5 s | 194 MiB |
+
+The saved 1024×1024 sweep contains ten non-reference comparisons across the
+four series. The momentum-domain series uses a 1024×1025 evaluation grid
+because its finest momentum spacing is slightly smaller than the reference
+spacing. At `--ot-rtol 0.05`, pruning the `dt = 0.025` and `0.0125` pair
+reduced 553,532 and 553,755 positive weights to 81,826 and 86,845.
+
+All ten comparisons reached the 5% relative-change criterion and the `1e-6`
+L¹ marginal residual tolerance. Cases ran in parallel and peak resident
+memory is the largest observed for any comparison in the series.
+
+| Series | Converged comparisons | Comparison time | Peak RSS |
 | --- | ---: | ---: | ---: |
-| Initial 160×465 versus 320×465, two threads | 1.64 s | 0.035 s | 80 MiB |
-| Evolved 320×465 at `t = 1`, `dt = 0.05` versus `0.025`, four threads | 65.5 s | 9.5 s | 204 MiB |
+| `dt` | 3/3 | 115–273 s | 403 MiB |
+| `n_theta` | 3/3 | 214–626 s | 592 MiB |
+| `n_p` | 3/3 | 156–1,251 s | 939 MiB |
+| `p_max` | 1/1 | 245 s | 497 MiB |
 
-The evolved comparison retained 80,743 and 80,613 positive points and
-certified a distance of approximately 0.003381. The run script generated
-both evolved snapshots in 3.2 s with 39 MiB peak resident memory. Exact
-solve times depend on the two distributions and the available CPU threads.
+The `n_p = 128` comparison accounts for the longest solve. It retained
+369,222 positive source weights and 83,324 reference weights after pruning.

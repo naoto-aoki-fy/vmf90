@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
+import convergence_ot
 from hmf import HMF
 import plot_convergence as plot
 import run_convergence as run
@@ -30,7 +31,7 @@ MIXED = [
     "--base-dt", ".05", "--base-n-theta", "160",
     "--base-n-p", "257", "--base-p-max", "4",
 ]
-HAS_DEBLAIS = importlib.util.find_spec("deblais") is not None
+HAS_MULTISCALE_OT = importlib.util.find_spec("MultiScaleOT") is not None
 
 
 def read_tsv(path):
@@ -308,47 +309,125 @@ class RemapTest(unittest.TestCase):
         self.assertEqual(cloud.weights.dtype, np.float64)
 
 
-@unittest.skipUnless(HAS_DEBLAIS, "deblais is unavailable")
 class TransportTest(unittest.TestCase):
-    @staticmethod
-    def cloud(theta, p):
-        theta = np.asarray(theta)
-        points = np.column_stack((np.cos(theta), np.sin(theta), p))
-        return plot.Cloud(points, np.full(theta.size, 1.0 / theta.size), 1.0, 0.0)
+    grid = plot.Grid(8, 9, 2)
 
-    def assert_certified_distance(self, source, target, expected):
-        result = plot.transport(source, target)
-        self.assertTrue(result["optimal"], result)
-        self.assertAlmostEqual(result["w2"], expected)
-        self.assertLessEqual(result["mass_residual"], plot.VERIFY_TOL)
+    def cloud(self, cells):
+        f = np.zeros((self.grid.n_p, self.grid.n_theta))
+        for j, i, weight in cells:
+            f[j, i] = weight
+        return plot.point_cloud(f, self.grid, self.grid)
 
-    def test_self_distance_symmetry_periodic_seam_and_analytic_cases(self):
-        source = self.cloud([0], [0])
-        self.assert_certified_distance(source, source, 0)
-        self.assert_certified_distance(source, self.cloud([0], [2]), 2)
-        a = self.cloud([-math.pi + .1], [0])
-        b = self.cloud([math.pi - .1], [0])
-        for first, second in [(a, b), (b, a)]:
-            self.assert_certified_distance(first, second, 2 * math.sin(.1))
+    def test_identical_distributions_skip_solver(self):
+        cells = [(0, 0, 1), (3, 2, 2)]
+        with patch.object(plot, "sinkhorn_stages") as stages:
+            result = plot.transport(self.cloud(cells), self.cloud(cells), self.grid)
+        stages.assert_not_called()
+        self.assertTrue(result["converged"])
+        self.assertEqual(result["ot_stages"], 0)
+        self.assertEqual(result["w2"], 0.0)
 
-    def test_same_marginals_different_correlations(self):
-        a = self.cloud([0, math.pi], [-1, 1])
-        b = self.cloud([0, math.pi], [1, -1])
-        self.assert_certified_distance(a, b, 2)
+    def assert_approximate_distance(self, a, b, expected):
+        result = plot.transport(a, b, self.grid, 0.01)
+        self.assertTrue(result["converged"], result)
+        self.assertAlmostEqual(result["w2"], expected, delta=0.01 * expected)
+        self.assertLessEqual(result["mass_residual"], 1e-6)
+        return result["w2"]
 
-    def test_uncertified_cost_is_not_reported(self):
-        import deblais
+    @unittest.skipUnless(HAS_MULTISCALE_OT, "MultiScaleOT is unavailable")
+    def test_periodic_seam_and_momentum_translation(self):
+        source = self.cloud([(0, 0, 1)])
+        self.assert_approximate_distance(source, self.cloud([(4, 0, 1)]), 2)
+        self.assert_approximate_distance(source, self.cloud([(0, 7, 1)]), 2 * math.sin(math.pi / 8))
 
-        source = self.cloud([0], [0])
-        target = self.cloud([0], [2])
-        check = deblais.certify
-        with patch.object(deblais, "certify", wraps=check) as certify:
-            with patch.object(deblais.Certificate, "optimal", return_value=False):
-                result = plot.transport(source, target)
-        self.assertTrue(certify.call_args.kwargs["all_pairs"])
-        self.assertFalse(result["optimal"])
+    @unittest.skipUnless(HAS_MULTISCALE_OT, "MultiScaleOT is unavailable")
+    def test_symmetry_and_different_correlations_with_equal_marginals(self):
+        a = self.cloud([(2, 0, 1), (6, 4, 1)])
+        b = self.cloud([(6, 0, 1), (2, 4, 1)])
+        forward = self.assert_approximate_distance(a, b, 2)
+        backward = self.assert_approximate_distance(b, a, 2)
+        self.assertAlmostEqual(forward, backward)
+
+    @unittest.skipUnless(HAS_MULTISCALE_OT, "MultiScaleOT is unavailable")
+    def test_accelerated_scaling_of_nonuniform_momentum_translation(self):
+        grid = plot.Grid(384, 6, 2)
+        a = np.zeros((grid.n_p, grid.n_theta))
+        b = a.copy()
+        a[2] = b[3] = 1 + np.random.default_rng(10).uniform(size=grid.n_theta)
+        source, target = (plot.point_cloud(f, grid, grid) for f in (a, b))
+        with patch.object(convergence_ot, "dual_correction", wraps=convergence_ot.dual_correction) as correction:
+            result = plot.transport(source, target, grid)
+        self.assertTrue(correction.called)
+        self.assertTrue(result["converged"], result)
+        self.assertLessEqual(result["mass_residual"], 1e-6)
+        self.assertAlmostEqual(result["w2"], grid.dp, places=5)
+
+    @unittest.skipUnless(HAS_MULTISCALE_OT, "MultiScaleOT is unavailable")
+    def test_cost_transform_matches_squared_euclidean_dual_projection(self):
+        points = self.cloud([(0, 0, 1), (2, 0, 1), (8, 4, 1)]).points
+        sites = self.cloud([(0, 0, 1), (2, 1, 1), (6, 4, 1), (8, 4, 1)]).points
+        potentials = np.array([1.0, 3.5, -0.25, -2.0])
+        cost = np.sum((points[:, None] - sites[None, :]) ** 2, axis=2)
+        expected = np.min(cost - potentials, axis=1)
+        np.testing.assert_allclose(convergence_ot.squared_cost_transform(points, sites, potentials), expected)
+
+    def test_smallest_masses_are_removed_within_each_half_budget(self):
+        a = self.cloud([(0, 0, 1e-12), (1, 0, 2e-12), (2, 0, 1e-3), (3, 0, 1)])
+        b = self.cloud([(0, 0, 1e-11), (8, 0, 1)])
+        with patch.object(plot, "sinkhorn_stages", return_value=iter([(4, 0), (4, 0)])) as stages:
+            result = plot.transport(a, b, self.grid)
+        self.assertEqual(result["source_points_after_pruning"], 2)
+        self.assertEqual(result["reference_points_after_pruning"], 1)
+        a_points, a_weights, b_points, b_weights, *_ = stages.call_args.args
+        np.testing.assert_array_equal(a_points, a.points[2:])
+        np.testing.assert_array_equal(b_points, b.points[1:])
+        self.assertAlmostEqual(a_weights.sum(), 1)
+        self.assertAlmostEqual(b_weights.sum(), 1)
+        diameter = math.hypot(2, 2 * self.grid.p_max)
+        bound = diameter * (math.sqrt(a.weights[:2].sum()) + math.sqrt(b.weights[0]))
+        tv = 1 - min(a.weights[0], b.weights[0])
+        self.assertAlmostEqual(result["pruning_error_bound"], bound)
+        self.assertLessEqual(bound, 0.1 * plot.DEFAULT_OT_RTOL * self.grid.dp * math.sqrt(tv))
+
+    def test_relative_change_controls_epsilon_stages(self):
+        a, b = self.cloud([(0, 0, 1)]), self.cloud([(4, 0, 1)])
+        progress = []
+        with patch.object(plot, "sinkhorn_stages", return_value=iter([(4, 0), (2.25, 0), (1.45**2, 0)])):
+            result = plot.transport(a, b, self.grid, 0.05, on_progress=progress.append)
+        self.assertTrue(result["converged"], result)
+        self.assertEqual(result["ot_stages"], 3)
+        self.assertAlmostEqual(result["ot_epsilon"], self.grid.dp**2 / 16)
+        self.assertAlmostEqual(result["relative_change"], 0.05 / 1.45)
+        self.assertAlmostEqual(result["w2"], 1.45)
+        self.assertTrue(progress[-1].startswith("[STAGE] 3/8 epsilon="))
+        self.assertIn("W₂≈1.45 relative_change=", progress[-1])
+
+    def test_stage_limit_and_mass_residual_failure(self):
+        a, b = self.cloud([(0, 0, 1)]), self.cloud([(4, 0, 1)])
+        costs = [(1.5**n, 0) for n in range(plot.MAX_OT_STAGES)]
+        with patch.object(plot, "sinkhorn_stages", return_value=iter(costs)):
+            result = plot.transport(a, b, self.grid)
+        self.assertFalse(result["converged"])
         self.assertIsNone(result["w2"])
+        self.assertEqual(result["ot_stages"], 8)
+        self.assertAlmostEqual(result["last_estimate"], math.sqrt(costs[-1][0]))
+        with patch.object(plot, "sinkhorn_stages", return_value=iter([(4, 0), (4, 2e-6)])):
+            result = plot.transport(a, b, self.grid)
+        self.assertFalse(result["converged"])
+        self.assertIsNone(result["w2"])
+        self.assertEqual(result["mass_residual"], 2e-6)
+        self.assertEqual(result["last_estimate"], 2)
+        self.assertIn("residual", result["status"])
 
+    def test_invalid_relative_tolerance(self):
+        for value in ("0", "-0.1", "1", "2", "nan", "inf"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    plot.main(["input", "--output", "output", f"--ot-rtol={value}"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("--ot-rtol must be finite", stderr.getvalue())
+
+    @unittest.skipUnless(HAS_MULTISCALE_OT, "MultiScaleOT is unavailable")
     @unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert is unavailable")
     def test_cli_reference_selection_and_plot_scales(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -365,7 +444,8 @@ class TransportTest(unittest.TestCase):
             self.assertEqual(len(rows), 8)
             self.assertEqual(stdout.getvalue(), "")
             logs = iter(stderr.getvalue().splitlines())
-            self.assertEqual(next(logs), "Running 4 series with 8 comparisons (grid refinement=2)")
+            self.assertEqual(next(logs), "Running 4 series with 8 comparisons "
+                             "(grid refinement=2, OT relative tolerance=0.05)")
             references = {row["series"]: row for row in rows if row["is_reference"] == "True"}
             self.assertEqual(float(references["dt"]["dt"]), .05)
             self.assertEqual(int(references["n_theta"]["n_theta"]), 16)
@@ -382,18 +462,15 @@ class TransportTest(unittest.TestCase):
                     completed += 1
                     self.assertEqual(next(logs), f'[START] comparison={completed}/8 series={series} '
                                                  f'{series}={row[series]} file={row["file"]}')
-                    if row["is_reference"] == "True":
-                        self.assertRegex(next(logs), rf"^\[DONE\] completed={completed}/8 W₂=0 elapsed=\d+\.\d+s "
-                                                     r"\(baseline identity, solve and verification skipped\)$")
-                    else:
-                        self.assertEqual(next(logs), "[SOLVE] Starting optimal transport solve with "
-                                                     f'target_points={row["source_points"]} '
-                                                     f'baseline_points={row["reference_points"]}')
-                        self.assertRegex(next(logs), r"^\[VERIFY\] Starting optimality verification after solve=\d+\.\d+s$")
-                        self.assertRegex(next(logs), rf"^\[DONE\] completed={completed}/8 W₂=\S+ elapsed=\d+\.\d+s$")
+                    if int(row["ot_stages"]) > 0:
+                        self.assertTrue(next(logs).startswith("[SOLVE] Sparse Sinkhorn"))
+                        for stage in range(1, int(row["ot_stages"]) + 1):
+                            self.assertTrue(next(logs).startswith(f"[STAGE] {stage}/8 epsilon="))
+                    self.assertTrue(next(logs).startswith(f"[DONE] completed={completed}/8 W₂≈{float(row['w2']):.9g}"))
                 svg_path = Path(f"{prefix}_{suffix}.svg")
                 png_path = Path(f"{prefix}_{suffix}.png")
                 self.assertEqual(next(logs), f"[PLOT] Saved SVG {svg_path} and PNG {png_path}")
+                self.assertIn("W₂ approximation", svg_path.read_text())
                 svg = ET.parse(svg_path)
                 grid = svg.find(f'{namespace}g[@class="grid"]')
                 self.assertEqual(grid.get("data-x-scale"), "logarithmic")
@@ -405,61 +482,33 @@ class TransportTest(unittest.TestCase):
             self.assertEqual(list(logs), [])
 
     @unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert is unavailable")
-    def test_cli_reports_comparison_failures_before_starting_next_comparison(self):
-        import deblais
-
+    def test_cli_excludes_failed_comparisons_and_writes_all_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             results = root / "results"
             prefix = root / "convergence"
             with contextlib.redirect_stderr(io.StringIO()):
-                run.main([*SWEEP, "--output", str(results), "--t-eval", "0"])
-            solve = deblais.solve
-            certify = deblais.certify
-            stderr = io.StringIO()
-            files_by_dt = {float(row["dt"]): row["file"] for row in read_tsv(results / run.MANIFEST)}
-            solve_failure = f"[ERROR] series=dt file={files_by_dt[.025]}: solve error: simulated solve failure"
-            verify_failure = (f"[ERROR] series=dt file={files_by_dt[.05]}: verification error: "
-                              "simulated verification failure")
-
-            def solve_with_failure(*args, **kwargs):
-                logs = stderr.getvalue().splitlines()
-                self.assertTrue(logs[-1].startswith("[SOLVE]"))
-                if "comparison=2/7" in logs[-2]:
-                    raise RuntimeError("simulated solve failure")
-                self.assertIn(solve_failure, logs)
-                if "comparison=4/7" in logs[-2]:
-                    self.assertIn(verify_failure, logs)
-                return solve(*args, **kwargs)
-
-            def certify_with_failure(*args, **kwargs):
-                logs = stderr.getvalue().splitlines()
-                self.assertTrue(logs[-1].startswith("[VERIFY]"))
-                if "comparison=3/7" in logs[-3]:
-                    raise RuntimeError("simulated verification failure")
-                return certify(*args, **kwargs)
-
-            with (patch.object(deblais, "solve", side_effect=solve_with_failure),
-                  patch.object(deblais, "certify", side_effect=certify_with_failure),
-                  contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()) as stdout,
-                  self.assertRaises(SystemExit) as error):
+                run.main([*SWEEP, "--output", str(results), "--t-eval", "1"])
+            costs = [(1.5**n, 0) for n in range(plot.MAX_OT_STAGES)]
+            with (patch.object(plot, "sinkhorn_stages", side_effect=[iter(costs), iter([(4, 0), (4, 0)]),
+                                                                   iter([(9, 0), (9, 0)])]),
+                  contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error):
                 plot.main([str(results), "--output", str(prefix)])
             self.assertEqual(error.exception.code, 1)
-            self.assertEqual(stdout.getvalue(), "")
-            logs = stderr.getvalue().splitlines()
-            self.assertEqual([line for line in logs if line.startswith("[ERROR]")], [solve_failure, verify_failure])
-            self.assertEqual(sum(line.startswith("[START]") for line in logs), 7)
-            self.assertEqual(sum(line.startswith("[SOLVE]") for line in logs), 3)
-            self.assertEqual(sum(line.startswith("[VERIFY]") for line in logs), 2)
-            self.assertEqual(sum(line.startswith("[DONE]") for line in logs), 5)
-            self.assertTrue(any(line.startswith("[DONE] completed=7/7 ") for line in logs))
-            tsv_path = prefix.with_suffix(".tsv")
-            self.assertRegex(logs[-1], r"^Processed 7/7 comparisons with 2 failures in \d+\.\d+s\. TSV: "
-                                       rf"{re.escape(str(tsv_path))}$")
-            rows = read_tsv(tsv_path)
+            logs = stderr.getvalue()
+            self.assertLess(logs.index("[ERROR] series=dt"), logs.index("[START] comparison=3/7"))
+            self.assertIn("Processed 7/7 comparisons with 1 failures", logs)
+            rows = read_tsv(prefix.with_suffix(".tsv"))
             self.assertEqual(len(rows), 7)
-            self.assertEqual([row["status"] for row in rows if row["optimal"] == "False"],
-                             ["solve error: simulated solve failure", "verification error: simulated verification failure"])
+            self.assertEqual(rows[1]["converged"], "False")
+            self.assertEqual(rows[1]["w2"], "")
+            self.assertNotEqual(rows[1]["last_estimate"], "")
+            self.assertEqual(rows[2]["w2"], "2.0")
+            for suffix, _ in plot.PLOTS.values():
+                self.assertTrue(Path(f"{prefix}_{suffix}.svg").is_file())
+                self.assertTrue(Path(f"{prefix}_{suffix}.png").is_file())
+            dt_chart = ET.parse(f"{prefix}_dt.svg")
+            self.assertEqual(len(dt_chart.findall(".//{http://www.w3.org/2000/svg}circle")), 2)
 
     @unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert is unavailable")
     def test_cli_reports_missing_comparison_file_once_and_preserves_fatal_exit(self):

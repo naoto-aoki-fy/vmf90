@@ -21,7 +21,7 @@ Requirements
 
 - GNU Make and gfortran to build the shared library on Linux.
 - Python 3.10 or later and NumPy for the Python wrapper and regression tests.
-- deblais 2.3.0 and `rsvg-convert` for `plot_convergence.py`.
+- MultiScaleOT 0.3.8, SciPy, and `rsvg-convert` for `plot_convergence.py`.
 
 Usage
 -----
@@ -147,12 +147,17 @@ python3 run_convergence.py \
     --n-p 9,17,33 --p-max-geometric 2 8 2 \
     --base-dt 0.05 --base-n-theta 16 --base-n-p 17 --base-p-max 4 \
     --output results
-python3 plot_convergence.py results --output convergence --ot-refine 1
+python3 plot_convergence.py results --output convergence --ot-rtol 0.05 --ot-refine 1
 ```
 
 The plot command writes `convergence.tsv` and four SVG/PNG pairs with the
-`convergence` prefix. Use `--t-eval 0` on the run command to compare the initial
-distributions. See the [numerical method and output fields](doc/convergence.md).
+`convergence` prefix. It estimates the joint W₂ distance using multiscale
+sparse Sinkhorn. `--ot-rtol` controls the relative change between consecutive
+estimates and accepts values strictly between 0 and 1. The default is `0.05`.
+Comparisons that fail convergence have a blank `w2` in the TSV and are omitted
+from the plots. The command writes the outputs before returning status 1.
+Use `--t-eval 0` on the run command to compare the initial distributions.
+See the [solver setup, numerical method, and output fields](doc/convergence.md).
 
 Documentation
 -------------

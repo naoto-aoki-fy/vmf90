@@ -1,4 +1,4 @@
-"""Compare evolved WBIC distributions with certified joint W2 distances."""
+"""Compare evolved WBIC distributions with approximate joint W2 distances."""
 
 import argparse
 import csv
@@ -12,12 +12,14 @@ from time import perf_counter
 
 import numpy as np
 
+from convergence_ot import sinkhorn_stages
 from plot_wbic import render_chart
 from run_convergence import GRID_COUNTS, MANIFEST, MANIFEST_COLUMNS, SERIES, log, write_tsv
 from run_wbic import cell_edges
 
 
-VERIFY_TOL = 1e-9
+DEFAULT_OT_RTOL = 0.05
+MAX_OT_STAGES = 8
 PLOTS = {
     "dt": ("dt", "Time step Δt"),
     "n_theta": ("theta", "Angular grid points Nθ"),
@@ -27,8 +29,9 @@ PLOTS = {
 RESULT_COLUMNS = (
     *MANIFEST_COLUMNS, "reference_file", "is_reference", "w2", "uncorrected_mass",
     "negative_mass", "ot_n_theta", "ot_n_p", "ot_grid_points", "ot_refine",
-    "source_points", "reference_points", "solve_seconds", "verify_seconds",
-    "optimal", "primal_dual_gap", "strict_gap", "mass_residual", "local_mass_residual", "status",
+    "source_points", "reference_points", "source_points_after_pruning", "reference_points_after_pruning",
+    "solve_seconds", "ot_rtol", "ot_epsilon", "ot_stages", "relative_change", "mass_residual",
+    "pruning_error_bound", "last_estimate", "converged", "status",
 )
 
 
@@ -61,6 +64,7 @@ class Cloud:
     weights: np.ndarray
     uncorrected_mass: float
     negative_mass: float
+    cell_indices: np.ndarray
 
 
 class ComparisonError(ValueError):
@@ -173,7 +177,11 @@ def point_cloud(f, source, target):
     points = np.column_stack((np.cos(theta), np.sin(theta), p))
     weights = moved[j, i]
     weights /= weights.sum()
-    return Cloud(points, weights, total, negative)
+    positive = weights > 0.0
+    indices = j * target.n_theta + i
+    if not positive.all():
+        points, weights, indices = points[positive], weights[positive], indices[positive]
+    return Cloud(points, weights, total, negative, indices)
 
 
 def load_cloud(directory, row, grid):
@@ -185,46 +193,97 @@ def load_cloud(directory, row, grid):
         raise ComparisonError(f'{row["file"]}: {error}') from error
 
 
-def transport(source, reference, *, initial=False, on_progress=None):
-    """Solve and certify squared Euclidean transport, optionally logging each stage."""
-    import deblais
+def prune_cloud(cloud, budget):
+    """Drop the longest ascending prefix of masses within the budget."""
+    order = np.argsort(cloud.weights, kind="stable")
+    cumulative = np.cumsum(cloud.weights[order])
+    count = min(int(np.searchsorted(cumulative, budget, side="right")), order.size - 1)
+    keep = np.ones(order.size, dtype=bool)
+    # Confirm the sum with accurate rounding at the pruning boundary.
+    removed = math.fsum(cloud.weights[order[:count]])
+    while removed > budget:
+        count -= 1
+        removed = math.fsum(cloud.weights[order[:count]])
+    keep[order[:count]] = False
+    weights = cloud.weights[keep]
+    return cloud.points[keep], weights / weights.sum(), removed
 
-    args = (source.points, reference.points, source.weights, reference.weights)
-    options = {"flows": "real"}
-    if not initial:
-        # With zero decomposition sweeps, deblais uses a multiscale start.
-        # Its small coarsest problem helps when evolution adds diffuse tails.
-        options.update(method="decomposition", sweeps=0, min_size=64)
-    if on_progress is not None:
-        on_progress(f"[SOLVE] Starting optimal transport solve with target_points={source.weights.size} "
-                    f"baseline_points={reference.weights.size}")
+
+def transport(source, reference, grid, rtol=DEFAULT_OT_RTOL, *, on_progress=None):
+    """Estimate W2 and retain diagnostics for comparisons that do not converge."""
     started = perf_counter()
-    try:
-        plan = deblais.solve(*args, p=2, options=options)
-    except (ValueError, RuntimeError, FloatingPointError) as error:
-        return dict(solve_seconds=perf_counter() - started, optimal=False, status=f"solve error: {error}")
-    solve_seconds = perf_counter() - started
-    if on_progress is not None:
-        on_progress(f"[VERIFY] Starting optimality verification after solve={solve_seconds:.1f}s")
-    started = perf_counter()
-    try:
-        certificate = deblais.certify(plan, *args, p=2, all_pairs=True)
-    except (ValueError, RuntimeError, FloatingPointError) as error:
-        return dict(solve_seconds=solve_seconds, verify_seconds=perf_counter() - started,
-                    optimal=False, status=f"verification error: {error}")
-    verify_seconds = perf_counter() - started
-    optimal = (plan.status == "optimal" and certificate.optimal(tol=VERIFY_TOL)
-               and math.isfinite(plan.cost) and plan.cost >= 0)
-    return dict(
-        w2=math.sqrt(plan.cost) if optimal else None, solve_seconds=solve_seconds,
-        verify_seconds=verify_seconds, optimal=optimal, primal_dual_gap=certificate.gap,
-        strict_gap=certificate.strict_gap, mass_residual=certificate.marginal_error,
-        local_mass_residual=certificate.local_marginal_error,
-        status="certified" if optimal else f"uncertified ({plan.status})",
+    result = dict(
+        w2=None, ot_rtol=rtol, ot_stages=0, pruning_error_bound=0.0,
+        source_points_after_pruning=source.weights.size,
+        reference_points_after_pruning=reference.weights.size,
     )
+    if source is reference:
+        tv = 0.0
+    else:
+        difference = np.zeros(grid.n_theta * grid.n_p)
+        difference[source.cell_indices] = source.weights
+        difference[reference.cell_indices] -= reference.weights
+        tv = float(np.abs(difference, out=difference).sum()) / 2.0
+        del difference
+    if tv == 0:
+        return dict(result, w2=0.0, last_estimate=0.0, mass_residual=0.0, converged=True,
+                    solve_seconds=perf_counter() - started, status="identical distributions")
+
+    spacing = min(2.0 * math.sin(math.pi / grid.n_theta), grid.dp)
+    diameter = math.hypot(2.0, 2.0 * grid.p_max)
+    epsilon = (spacing / 2.0) ** 2
+    if not (epsilon > 0 and diameter <= math.sqrt(np.finfo(np.float64).max)):
+        return dict(result, converged=False, status="invalid grid scale for transport",
+                    solve_seconds=perf_counter() - started)
+    lower_bound = spacing * math.sqrt(tv)
+    budget = (0.05 * rtol * lower_bound / diameter) ** 2
+    a_points, a_weights, removed_a = prune_cloud(source, budget)
+    b_points, b_weights, removed_b = prune_cloud(reference, budget)
+    result.update(source_points_after_pruning=a_weights.size, reference_points_after_pruning=b_weights.size,
+                  pruning_error_bound=diameter * (math.sqrt(removed_a) + math.sqrt(removed_b)))
+    if on_progress is not None:
+        on_progress(f"[SOLVE] Sparse Sinkhorn with source_points={source.weights.size}→{a_weights.size} "
+                    f"reference_points={reference.weights.size}→{b_weights.size}")
+
+    mass_tol = min(1e-6, 0.01 * rtol)
+    stages = sinkhorn_stages(a_points, a_weights, b_points, b_weights, spacing, epsilon, mass_tol, MAX_OT_STAGES)
+    result.update(converged=False, status=f"relative tolerance not reached in {MAX_OT_STAGES} stages")
+    previous = None
+    for stage in range(1, MAX_OT_STAGES + 1):
+        stage_started = perf_counter()
+        estimate = change = residual = None
+        result.update(ot_stages=stage, ot_epsilon=epsilon)
+        try:
+            cost, residual = next(stages)
+            if not (math.isfinite(cost) and cost > 0.0):
+                raise RuntimeError("invalid transport cost")
+            estimate = math.sqrt(cost)
+            if previous is not None:
+                change = abs(estimate - previous) / estimate
+            if not (math.isfinite(residual) and residual <= mass_tol):
+                raise RuntimeError(f"marginal L1 residual exceeds {mass_tol:.6g}")
+            result["last_estimate"] = estimate
+        except (ImportError, RuntimeError, ValueError, FloatingPointError) as error:
+            result["status"] = f"solve error: {error}"
+        finally:
+            result.update(relative_change=change, mass_residual=residual)
+            if on_progress is not None:
+                w2_text = "unavailable" if estimate is None else f"{estimate:.9g}"
+                change_text = "unavailable" if change is None else f"{change:.6g}"
+                on_progress(f"[STAGE] {stage}/{MAX_OT_STAGES} epsilon={epsilon:.9g} W₂≈{w2_text} "
+                            f"relative_change={change_text} elapsed={perf_counter() - stage_started:.1f}s")
+        if result["status"].startswith("solve error:"):
+            break
+        if change is not None and change <= rtol:
+            result.update(w2=estimate, converged=True, status="converged")
+            break
+        previous = estimate
+        epsilon *= 0.5
+    return dict(result, solve_seconds=perf_counter() - started)
 
 
-def evaluate_series(directory, series, rows, refinement, *, on_progress=None, offset=0, total=None):
+def evaluate_series(directory, series, rows, refinement, rtol=DEFAULT_OT_RTOL, *,
+                    on_progress=None, offset=0, total=None):
     """Yield comparisons in parameter order, optionally reporting progress across series."""
     grid = series_grid(rows, refinement)
     reference_row = (min if series == "dt" else max)(rows, key=lambda row: row[series])
@@ -237,15 +296,8 @@ def evaluate_series(directory, series, rows, refinement, *, on_progress=None, of
             on_progress(f'[START] comparison={index}/{total} series={series} {series}={row[series]} file={row["file"]}')
             started = perf_counter()
         is_reference = row is reference_row
-        if is_reference:
-            source = reference
-            # Identity coupling is feasible and has exactly zero cost.
-            result = dict(w2=0.0, solve_seconds=0.0, verify_seconds=0.0, optimal=True,
-                          primal_dual_gap=0.0, strict_gap=0.0, mass_residual=0.0,
-                          local_mass_residual=0.0, status="reference identity")
-        else:
-            source = load_cloud(directory, row, grid)
-            result = transport(source, reference, initial=float(row["t_eval"]) == 0.0, on_progress=on_progress)
+        source = reference if is_reference else load_cloud(directory, row, grid)
+        result = transport(source, reference, grid, rtol, on_progress=on_progress)
         metadata = {name: row[name] for name in MANIFEST_COLUMNS}
         metadata.update(series=series, reference_file=reference_row["file"], is_reference=is_reference,
                         uncorrected_mass=source.uncorrected_mass, negative_mass=source.negative_mass,
@@ -253,9 +305,9 @@ def evaluate_series(directory, series, rows, refinement, *, on_progress=None, of
                         ot_refine=refinement, source_points=source.weights.size,
                         reference_points=reference.weights.size)
         if on_progress is not None:
-            if result["optimal"]:
-                skipped = " (baseline identity, solve and verification skipped)" if is_reference else ""
-                on_progress(f'[DONE] completed={index}/{total} W₂={result["w2"]:.9g} '
+            if result["converged"]:
+                skipped = " (identical distributions)" if result["ot_stages"] == 0 else ""
+                on_progress(f'[DONE] completed={index}/{total} W₂≈{result["w2"]:.9g} '
                             f'elapsed={perf_counter() - started:.1f}s{skipped}')
             else:
                 on_progress(f'[ERROR] series={series} file={row["file"]}: {result["status"]}')
@@ -270,7 +322,7 @@ def plot_series(prefix, converter, series, rows):
     reference = next(row for row in rows if row["is_reference"])
     label = (f'Reference {reference[series]:g}  ·  t = {reference["t_eval"]}'
              f'  ·  e = {reference["e"]}  ·  M₀ = {reference["m0"]}')
-    chart = render_chart("WBIC time evolution convergence", x_label, "W₂", label, points, log_y,
+    chart = render_chart("WBIC time evolution convergence", x_label, "W₂ approximation", label, points, log_y,
                          x_values=[row[series] for row in rows])
     svg = chart.encode("utf-8")
     png = subprocess.run([converter], input=svg, stdout=subprocess.PIPE, check=True).stdout
@@ -286,9 +338,13 @@ def main(argv=None):
     parser.add_argument("input", type=Path, help="directory produced by run_convergence.py")
     parser.add_argument("--output", type=Path, required=True, help="prefix for the TSV, SVG and PNG files")
     parser.add_argument("--ot-refine", type=int, default=1, help="evaluation grid refinement (default: %(default)s)")
+    parser.add_argument("--ot-rtol", type=float, default=DEFAULT_OT_RTOL,
+                        help="target relative change of W2 estimates (default: %(default)s)")
     args = parser.parse_args(argv)
     if args.ot_refine < 1:
         parser.error("--ot-refine must be a positive integer")
+    if not 0 < args.ot_rtol < 1:
+        parser.error("--ot-rtol must be finite and strictly between 0 and 1")
     started = perf_counter()
     try:
         converter = shutil.which("rsvg-convert")
@@ -296,16 +352,17 @@ def main(argv=None):
             raise ValueError("rsvg-convert is required to write PNG files")
         series_rows = read_manifest(args.input)
         total = sum(len(rows) for rows in series_rows.values())
-        log(f"Running {len(series_rows)} series with {total} comparisons (grid refinement={args.ot_refine})")
+        log(f"Running {len(series_rows)} series with {total} comparisons "
+            f"(grid refinement={args.ot_refine}, OT relative tolerance={args.ot_rtol:g})")
         args.output.parent.mkdir(parents=True, exist_ok=True)
         results = []
         failed = 0
         for series, rows in series_rows.items():
             comparisons = []
-            for row in evaluate_series(args.input, series, rows, args.ot_refine,
+            for row in evaluate_series(args.input, series, rows, args.ot_refine, args.ot_rtol,
                                        on_progress=log, offset=len(results), total=total):
                 comparisons.append(row)
-                if not row["optimal"]:
+                if not row["converged"]:
                     failed += 1
             results.extend(comparisons)
             svg_path, png_path = plot_series(args.output, converter, series, comparisons)
