@@ -214,7 +214,7 @@ def transport(source, reference, rtol=DEFAULT_OT_RTOL, *, refinement=1, on_progr
             while True:
                 stage_started = perf_counter()
                 result.update(ot_stages=result["ot_stages"] + 1, ot_refine=refinement)
-                centers, vertices, correction = reference_sites(
+                centers, vertices, correction, excluded_bound = reference_sites(
                     reference.theta, reference.p, reference.density, refinement)
                 budget = correction / 4
                 if not math.isfinite(budget) or budget <= EPS * diameter_squared:
@@ -227,8 +227,22 @@ def transport(source, reference, rtol=DEFAULT_OT_RTOL, *, refinement=1, on_progr
                             and 0 <= interval.residual < math.inf):
                         raise FloatingPointError("invalid SDOT cost interval or mass residual")
 
-                lower = math.sqrt(max(0, vertex.lower - 2 * correction))
-                upper = math.sqrt(center.upper + correction)
+                lower_squared = vertex.lower - 2 * correction
+                upper_squared = center.upper + correction
+                if excluded_bound > 0:
+                    span_upper = math.nextafter(span, math.inf)
+                    span_squared_upper = math.nextafter(span_upper * span_upper, math.inf)
+                    diameter_squared_upper = math.nextafter(4 + span_squared_upper, math.inf)
+                    excluded_cost = math.nextafter(diameter_squared_upper * excluded_bound, math.inf)
+                    lower_squared = math.nextafter(lower_squared, -math.inf) - excluded_cost
+                    upper_squared = math.nextafter(upper_squared, math.inf) + excluded_cost
+                    lower_squared = math.nextafter(lower_squared, -math.inf)
+                    upper_squared = math.nextafter(upper_squared, math.inf)
+                lower = math.sqrt(max(0, lower_squared))
+                upper = math.sqrt(upper_squared)
+                if excluded_bound > 0:
+                    lower = math.nextafter(lower, 0.0)
+                    upper = math.nextafter(upper, math.inf)
                 if not (0 <= lower <= upper < math.inf and upper > 0):
                     raise FloatingPointError("invalid continuous-distance interval")
                 relative = (upper - lower) / (upper + lower)

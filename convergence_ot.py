@@ -46,8 +46,27 @@ def midpoint(edges):
     return edges[:-1] + np.diff(edges) / 2
 
 
+def excluded_mass_bound(density, dp, dt, keep):
+    """Bound the excluded fraction of the original reference mass."""
+    density, dp, dt = np.broadcast_arrays(density, dp, dt)
+    excluded = ~keep
+    with np.errstate(under="ignore"):
+        lost = np.nextafter(density[excluded] * dp[excluded], np.inf)
+        lost = np.nextafter(lost * dt[excluded], np.inf)
+        kept = np.nextafter(density[keep] * dp[keep], 0.0)
+        kept = np.nextafter(kept * dt[keep], 0.0)
+    lost_upper = math.nextafter(math.fsum(lost), math.inf)
+    kept_lower = math.nextafter(math.fsum(kept), 0.0)
+    # The original total is at least the unnormalized retained mass.
+    if kept_lower == 0:
+        return 1.0
+    return min(1.0, math.nextafter(lost_upper / kept_lower, math.inf))
+
+
 def reference_sites(theta_edges, p_edges, density, divisions):
-    """Discretize the reference by subcell centers and periodic corner masses."""
+    """Return center and vertex sites, discretization error, and excluded-mass bound."""
+    if not np.isfinite(density).all() or np.any(density < 0):
+        raise FloatingPointError("invalid reference density")
     theta = subdivide(theta_edges, divisions)
     p = subdivide(p_edges, divisions)
     dt, dp = np.diff(theta), np.diff(p)
@@ -56,11 +75,26 @@ def reference_sites(theta_edges, p_edges, density, divisions):
     offsets = np.arange(divisions)
     j = (rows[:, None] * divisions + offsets)[:, :, None]
     i = (cols[:, None] * divisions + offsets)[:, None, :]
-    masses = density[rows, cols, None, None] * dp[j] * dt[i]
-    if np.any(masses <= 0):
-        raise FloatingPointError("reference subcell mass underflow")
-    # Use the same total for both placements. It differs from one by roundoff.
-    masses /= masses.sum()
+    cell_density = density[rows, cols, None, None]
+    with np.errstate(under="ignore"):
+        masses = cell_density * dp[j] * dt[i]
+        total = float(masses.sum())
+        if not math.isfinite(total) or total <= 0:
+            raise FloatingPointError("invalid reference subcell mass total")
+        # Use the same normalized mass for both placements, even when a
+        # positive subcell mass would round to zero at each of its vertices.
+        masses /= total
+        corner_mass = masses / 4
+        keep = corner_mass > 0
+        excluded_bound = 0.0
+        if not np.all(keep):
+            if not np.any(keep):
+                raise FloatingPointError("no representable reference subcell mass")
+            excluded_bound = excluded_mass_bound(cell_density, dp[j], dt[i], keep)
+            j, i = (a[keep] for a in np.broadcast_arrays(j, i))
+            masses = masses[keep]
+            masses /= masses.sum()
+            corner_mass = masses / 4
     error = float(np.sum(masses * (dp[j] ** 2 + dt[i] ** 2)) / 12)
     theta_center, p_center = midpoint(theta), midpoint(p)
     if (np.any(theta_center <= theta[:-1]) or np.any(theta_center >= theta[1:])
@@ -76,12 +110,9 @@ def reference_sites(theta_edges, p_edges, density, divisions):
     corners = np.concatenate((j * n_theta + i, j * n_theta + next_i,
                               (j + 1) * n_theta + i, (j + 1) * n_theta + next_i))
     indices, inverse = np.unique(corners, return_inverse=True)
-    corner_mass = center.mass / 4
-    if np.any(corner_mass <= 0):
-        raise FloatingPointError("reference vertex mass underflow")
-    vertex_mass = np.bincount(inverse, weights=np.tile(corner_mass, 4))
+    vertex_mass = np.bincount(inverse, weights=np.tile(corner_mass.ravel(), 4))
     vertex = Sites(theta[indices % n_theta], p[indices // n_theta], vertex_mass)
-    return center, vertex, error
+    return center, vertex, error, excluded_bound
 
 
 def clip_polygon(polygon, offset, slope_theta, slope_p):

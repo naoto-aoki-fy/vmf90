@@ -1,5 +1,6 @@
 import contextlib
 import csv
+from fractions import Fraction
 import importlib.util
 import io
 import math
@@ -309,7 +310,7 @@ class ReconstructionTest(unittest.TestCase):
     def test_periodic_vertices_clipping_and_half_width_momentum_cells(self):
         grid = plot.Grid(4, 3, 1)
         d = distribution(grid, [(0, i, 1) for i in range(4)] + [(2, 1, -0.25)])
-        center, vertex, correction = convergence_ot.reference_sites(d.theta, d.p, d.density, 2)
+        center, vertex, correction, excluded = convergence_ot.reference_sites(d.theta, d.p, d.density, 2)
         self.assertAlmostEqual(d.uncorrected_mass, 3.75 * grid.dtheta * grid.dp)
         self.assertAlmostEqual(d.negative_mass, .25 * grid.dtheta * grid.dp)
         self.assertEqual(center.mass.size, 2 * 8)
@@ -320,6 +321,37 @@ class ReconstructionTest(unittest.TestCase):
         self.assertEqual(np.count_nonzero(vertex.theta == d.theta[0]), 3)
         self.assertTrue(np.all(vertex.theta < d.theta[-1]))
         self.assertAlmostEqual(correction, ((grid.dtheta/2)**2 + (.5/2)**2) / 12)
+        self.assertEqual(excluded, 0)
+
+    def test_reference_excludes_underflowing_subcells_from_both_placements(self):
+        tiny = math.ulp(0.0)
+        theta = np.array([0., .5, 1.5, 2.5, 3.5, 5.5, 6.])
+        p = np.array([0., 1.])
+        density = np.array([[tiny, tiny, 16*tiny, 48*tiny, 8., 0.]])
+        # The first three masses vanish during multiplication, normalization,
+        # and division among vertices, respectively. The fourth is retained.
+        center, vertex, correction, excluded = convergence_ot.reference_sites(theta, p, density, 1)
+        np.testing.assert_array_equal(center.theta, [3., 4.5])
+        np.testing.assert_array_equal(center.mass, [3*tiny, 1.])
+        np.testing.assert_array_equal(vertex.theta, [2.5, 3.5, 5.5, 2.5, 3.5, 5.5])
+        self.assertTrue(np.all(vertex.mass > 0))
+        self.assertAlmostEqual(float(center.mass.sum()), 1.)
+        self.assertAlmostEqual(float(vertex.mass.sum()), 1.)
+        self.assertEqual(correction, 5/12)
+        exact_masses = [Fraction(float(value)) * Fraction(float(width))
+                        for value, width in zip(density[0], np.diff(theta))]
+        self.assertGreaterEqual(Fraction(excluded), sum(exact_masses[:3]) / sum(exact_masses))
+        self.assertLess(excluded, 4*tiny)
+
+    def test_reference_rejects_invalid_density_or_loss_of_all_mass(self):
+        theta = np.array([0., .5, 1.])
+        p = np.array([0., 1.])
+        for value in (-math.ulp(0.0), math.nan, math.inf):
+            with self.subTest(value=value), self.assertRaisesRegex(FloatingPointError, "invalid reference density"):
+                convergence_ot.reference_sites(theta, p, np.array([[value, 1.]]), 1)
+        for value in (0., math.ulp(0.0)):
+            with self.subTest(value=value), self.assertRaisesRegex(FloatingPointError, "mass total"):
+                convergence_ot.reference_sites(theta, p, np.array([[value, 0.]]), 1)
 
 
 class TransportTest(unittest.TestCase):
@@ -387,6 +419,42 @@ class TransportTest(unittest.TestCase):
         self.assertGreater(refined["ot_stages"], 1)
         self.assertEqual(refined["ot_refine"], 2**(refined["ot_stages"] - 1))
 
+    @requires_scipy
+    def test_momentum_translation_with_tiny_reference_mass(self):
+        tiny = 2 * math.ulp(0.0)
+        source = distribution(self.grid, [(1, 0, 1.), (1, 2, tiny)])
+        target = distribution(self.grid, [(7, 0, 1.), (7, 2, tiny)])
+        _, _, _, excluded = convergence_ot.reference_sites(target.theta, target.p, target.density, 1)
+        self.assertGreater(excluded, 0)
+        # Translation in momentum attains the lower bound from the mean shift.
+        result = self.assert_distance(source, target, 3., .001)
+        self.assertGreater(result["ot_stages"], 1)
+
+    def test_excluded_mass_widens_interval_before_relative_error_check(self):
+        source = distribution(self.grid, [(0, 0, 1.)])
+        target = distribution(self.grid, [(8, 0, 1.)])
+        center, vertex, _, _ = convergence_ot.reference_sites(target.theta, target.p, target.density, 1)
+        correction = .125
+        sdot = convergence_ot.SDOTResult(14., 16., 0., np.zeros(1), "simulated termination")
+        lower = math.sqrt(sdot.lower - 2 * correction)
+        upper = math.sqrt(sdot.upper + correction)
+        for excluded in (0., math.ulp(0.0), .025):
+            with (self.subTest(excluded=excluded),
+                  patch.object(plot, "reference_sites", return_value=(center, vertex, correction, excluded)),
+                  patch.object(plot, "solve_sdot", return_value=sdot)):
+                result = plot.transport(source, target, .05)
+                lo, hi = result["w2_lower"], result["w2_upper"]
+                if excluded == 0:
+                    self.assertEqual((lo, hi), (lower, upper))
+                else:
+                    penalty = 20 * excluded  # D² = 4 + (2 - (-2))²
+                    self.assertLess(lo, math.sqrt(sdot.lower - 2 * correction - penalty))
+                    self.assertGreater(hi, math.sqrt(sdot.upper + correction + penalty))
+                    self.assertAlmostEqual(lo, math.sqrt(sdot.lower - 2 * correction - penalty))
+                    self.assertAlmostEqual(hi, math.sqrt(sdot.upper + correction + penalty))
+                self.assertEqual(result["relative_error_bound"], (hi - lo) / (hi + lo))
+                self.assertEqual(result["converged"], excluded < .025)
+
     def test_diagonal_laguerre_cells_integrate_linear_and_quadratic_costs(self):
         pieces = convergence_ot.cell_integrals(np.array([0., 1.]), np.array([1., 0.]),
                                                np.array([0., -1.]), 1., np.zeros(2))
@@ -414,7 +482,7 @@ class TransportTest(unittest.TestCase):
     def test_more_than_eight_refinements_and_warm_starts(self):
         a = distribution(self.grid, [(0, 0, 1)])
         b = distribution(self.grid, [(8, 0, 1)])
-        center, vertex, _ = convergence_ot.reference_sites(b.theta, b.p, b.density, 1)
+        center, vertex, _, _ = convergence_ot.reference_sites(b.theta, b.p, b.density, 1)
         previous = {}
         subdivisions = []
 
@@ -423,7 +491,7 @@ class TransportTest(unittest.TestCase):
             np.testing.assert_array_equal(p, b.p)
             np.testing.assert_array_equal(density, b.density)
             subdivisions.append(refinement)
-            return center, vertex, 1 / refinement**2
+            return center, vertex, 1 / refinement**2, 0.
 
         def solve(theta, p, density, sites, diameter_squared, budget, warm):
             np.testing.assert_array_equal(theta, a.theta)

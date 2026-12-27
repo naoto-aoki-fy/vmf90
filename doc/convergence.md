@@ -69,6 +69,11 @@ One assigns each subcell's mass to its center. The other distributes the mass
 equally among its four vertices. Shared vertices, including the same angular
 vertex reached across the seam, are combined.
 
+If a positive-density subcell's normalized mass rounds to zero, or its
+normalized mass divided by four rounds to zero, both placements exclude the
+subcell. The retained masses are renormalized to one. A stage fails if no
+mass can be retained.
+
 ### Squared-cost bounds for a discrete reference
 
 For reference masses $b_k$ at sites $y_k$ and continuous source $\mu$,
@@ -101,19 +106,19 @@ $a_j$ is the source mass in angular interval $j$.
 
 The interpolated dual minus $E$ is a lower bound on the exact squared
 SDOT cost. The partition already transports all source mass. If its site
-masses differ from the prescribed ones by total variation $\delta$
-(half the L¹ difference), reassign at most $\delta$ of the source
+masses differ from the prescribed ones by total variation $r$
+(half the L¹ difference), reassign at most $r$ of the source
 mass from excess sites to deficit sites. Removing the original assignments
 only decreases the cost, and each new assignment costs at most
 $D^2=4+(p_{\max}-p_{\min})^2$, where the momentum span covers both
-domains. The interpolated transport cost plus $E+D^2\delta$ is
-therefore an upper bound. The stage targets $E$ and $D^2\delta$
+domains. The interpolated transport cost plus $E+D^2r$ is
+therefore an upper bound. The stage targets $E$ and $D^2r$
 of at most $B/8$ each, using the reference error allowance $B$
 below. Both budgets shrink with refinement.
 
 ### Correction for the continuous reference
 
-For a reference subcell of mass $m_i$ and widths
+For a retained reference subcell of renormalized mass $m_i$ and widths
 $\Delta\theta_i,\Delta p_i$, the variance of each uniform coordinate
 is its squared width divided by 12. Define
 
@@ -139,14 +144,26 @@ the same Taylor bound to a coupling with the continuous reference increases
 its cost by at most $2B$. The argument uses an unwrapped angle within
 each subcell and the periodic cost at its vertices.
 
-With $C_{\rm upper}$ from the center SDOT and $V_{\rm lower}$
-from the vertex SDOT, the resulting continuous-distance interval is
+Let $\delta$ be an upper bound on the excluded fraction of the original
+reference mass. The script computes each excluded subcell's mass from its
+original density and its two widths, rounding each multiplication upward
+with `nextafter` so a positive contribution survives underflow. It divides an
+upward-rounded sum by a lower bound on the retained mass to bound the excluded
+fraction. Removing the excluded mass and renormalizing the retained subcells
+changes the reference by at most $\delta$ in total variation. In either
+direction, at most $\delta$ of the transport plan must be reassigned, with an
+increase of at most $D^2$ per unit mass. The change in optimal squared cost is
+therefore at most $D^2\delta$.
+
+With $C_{\rm upper}$ from the center SDOT and $V_{\rm lower}$ from the
+vertex SDOT, the resulting continuous-distance interval is
 
 $$
-L=\sqrt{\max(0,V_{\rm lower}-2B)}\le W_2\le
-\sqrt{C_{\rm upper}+B}=U.
+L=\sqrt{\max(0,V_{\rm lower}-2B-D^2\delta)}\le W_2\le
+\sqrt{C_{\rm upper}+B+D^2\delta}=U.
 $$
 
+When a stage excludes mass, the script rounds both endpoints outward.
 The raw SDOT values can agree even when both miss the continuous W₂. The
 script doubles the number of subdivisions along both reference axes until
 $L>0$ and $\varepsilon_{\rm rel}=(U-L)/(U+L)$ is within
@@ -155,10 +172,11 @@ It reports $2LU/(L+U)$, the estimate that balances the relative errors
 at $L$ and $U$.
 
 **Scope of the guarantee.** The interval accounts for reference discretization,
-angular interpolation, and incomplete SDOT optimization between the
-continuous distributions reconstructed from the saved densities. The
-analysis uses exact arithmetic. Double-precision rounding and errors from
-the original Vlasov time evolution are outside the guarantee.
+excluded reference mass, angular interpolation, and incomplete SDOT optimization
+between the continuous distributions reconstructed from the saved densities.
+The underlying transport bounds use exact arithmetic. Other double-precision
+rounding and errors from the original Vlasov time evolution are outside the
+guarantee.
 
 ## Output
 
