@@ -4,10 +4,11 @@ import importlib.util
 import io
 import math
 from pathlib import Path
-import re
 import shutil
+import subprocess
 import tempfile
 from threading import Barrier, Event, Lock
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
@@ -31,7 +32,7 @@ MIXED = [
     "--base-dt", ".05", "--base-n-theta", "160",
     "--base-n-p", "257", "--base-p-max", "4",
 ]
-HAS_MULTISCALE_OT = importlib.util.find_spec("MultiScaleOT") is not None
+requires_scipy = unittest.skipUnless(importlib.util.find_spec("scipy"), "SciPy is unavailable")
 
 
 def read_tsv(path):
@@ -273,244 +274,338 @@ class RunConvergenceTest(unittest.TestCase):
                     self.assertFalse(manifest.exists())
 
 
-class RemapTest(unittest.TestCase):
-    def test_series_grid_refinement_and_noninteger_spacing_ratio(self):
-        rows = [dict(n_theta=8, n_p=5, p_max=2), dict(n_theta=12, n_p=6, p_max=3.1)]
-        self.assertEqual(plot.series_grid(rows, 1), plot.Grid(12, 8, 3.1))
-        self.assertEqual(plot.series_grid(rows, 2), plot.Grid(24, 15, 3.1))
+def distribution(grid, cells):
+    f = np.zeros((grid.n_p, grid.n_theta))
+    for j, i, weight in cells:
+        f[j, i] = weight
+    return plot.reconstruct(f, grid)
 
-    def test_uniform_density_matches_on_different_grids_and_refinements(self):
-        def uniform(grid):
-            f = np.full((grid.n_p, grid.n_theta), 0.3)
+
+class ReconstructionTest(unittest.TestCase):
+    def test_proportional_uniform_density_on_different_grids(self):
+        def uniform(grid, value):
+            f = np.full((grid.n_p, grid.n_theta), value)
             f[[0, -1]] *= 0.5
-            return f
+            return plot.reconstruct(f, grid)
 
-        coarse, fine = plot.Grid(4, 3, 2), plot.Grid(6, 5, 2)
-        for target in (fine, plot.Grid(12, 9, 2)):
-            a = plot.point_cloud(uniform(coarse), coarse, target)
-            b = plot.point_cloud(uniform(fine), fine, target)
-            np.testing.assert_array_equal(a.points, b.points)
-            np.testing.assert_array_equal(a.weights, b.weights)
+        source = uniform(plot.Grid(4, 3, 2), 0.3)
+        target = uniform(plot.Grid(6, 5, 2), 0.7)
+        with patch.object(plot, "solve_sdot") as solver:
+            result = plot.transport(source, target)
+        solver.assert_not_called()
+        self.assertTrue(result["converged"])
+        self.assertEqual(result["ot_stages"], 0)
+        self.assertEqual((result["w2_lower"], result["w2"], result["w2_upper"]), (0, 0, 0))
 
-    def test_overlap_wraps_seam_and_preserves_endpoint_mass(self):
-        source = plot.Grid(4, 3, 1)
-        target = plot.Grid(8, 9, 2)
-        f = np.zeros((3, 4))
-        f[0, 0] = 1
-        f[2, 1] = -0.25
-        cloud = plot.point_cloud(f, source, target)
-        # The support is theta ∈ [-pi, -3pi/4] ∪ [3pi/4, pi] and p ∈ [-1, -.5].
-        self.assertEqual(cloud.weights.size, 6)
-        np.testing.assert_allclose(cloud.weights, [1 / 4, 1 / 8, 1 / 8] * 2)
-        np.testing.assert_array_equal(cloud.points[:, 2], [-1] * 3 + [-.5] * 3)
-        self.assertAlmostEqual(cloud.uncorrected_mass, .75 * source.dtheta * source.dp)
-        self.assertAlmostEqual(cloud.negative_mass, .25 * source.dtheta * source.dp)
-        self.assertEqual(cloud.points.dtype, np.float64)
-        self.assertEqual(cloud.weights.dtype, np.float64)
+    def test_common_partition_with_zero_extension_and_nonuniform_density(self):
+        source = np.tile([[1.0], [1.0], [2.0]], (1, 4))
+        target = np.tile([[0.0], [4.0], [2.0], [2.0], [8.0], [0.0]], (1, 6))
+        a = plot.reconstruct(source, plot.Grid(4, 3, 1))
+        b = plot.reconstruct(target, plot.Grid(6, 6, 1.25))
+        self.assertTrue(plot.identical(a, b))
+        target[3, 0] = np.nextafter(2.0, 3.0)
+        self.assertFalse(plot.identical(a, plot.reconstruct(target, b.grid)))
+
+    def test_periodic_vertices_clipping_and_half_width_momentum_cells(self):
+        grid = plot.Grid(4, 3, 1)
+        d = distribution(grid, [(0, i, 1) for i in range(4)] + [(2, 1, -0.25)])
+        center, vertex, correction = convergence_ot.reference_sites(d.theta, d.p, d.density, 2)
+        self.assertAlmostEqual(d.uncorrected_mass, 3.75 * grid.dtheta * grid.dp)
+        self.assertAlmostEqual(d.negative_mass, .25 * grid.dtheta * grid.dp)
+        self.assertEqual(center.mass.size, 2 * 8)
+        self.assertEqual(vertex.mass.size, 3 * 8)
+        np.testing.assert_allclose(center.mass, 1/16)
+        np.testing.assert_allclose(center.p.reshape(4, 2, 2)[0, :, 0], [-.875, -.625])
+        np.testing.assert_allclose(vertex.mass.reshape(3, 8)[:, 0], [1/32, 1/16, 1/32])
+        self.assertEqual(np.count_nonzero(vertex.theta == d.theta[0]), 3)
+        self.assertTrue(np.all(vertex.theta < d.theta[-1]))
+        self.assertAlmostEqual(correction, ((grid.dtheta/2)**2 + (.5/2)**2) / 12)
 
 
 class TransportTest(unittest.TestCase):
     grid = plot.Grid(8, 9, 2)
 
-    def cloud(self, cells):
-        f = np.zeros((self.grid.n_p, self.grid.n_theta))
-        for j, i, weight in cells:
-            f[j, i] = weight
-        return plot.point_cloud(f, self.grid, self.grid)
+    def assert_distance(self, source, target, expected, rtol=0.01, **kwargs):
+        result = plot.transport(source, target, rtol, **kwargs)
+        self.assertTrue(result["converged"], result)
+        lo, hi, estimate = (result[k] for k in ("w2_lower", "w2_upper", "w2"))
+        self.assertLessEqual(lo, expected)
+        self.assertGreaterEqual(hi, expected)
+        self.assertAlmostEqual(estimate, 2 * lo * hi / (lo + hi))
+        self.assertAlmostEqual(result["relative_error_bound"], (hi - lo) / (hi + lo))
+        self.assertLessEqual(abs(estimate - expected) / expected, result["relative_error_bound"])
+        self.assertLessEqual(result["relative_error_bound"], rtol)
+        return result
 
-    def test_identical_distributions_skip_solver(self):
+    def test_identical_distributions_on_same_grid_skip_solver(self):
         cells = [(0, 0, 1), (3, 2, 2)]
-        with patch.object(plot, "sinkhorn_stages") as stages:
-            result = plot.transport(self.cloud(cells), self.cloud(cells), self.grid)
-        stages.assert_not_called()
-        self.assertTrue(result["converged"])
+        a, b = (distribution(self.grid, cells) for _ in range(2))
+        with patch.object(plot, "solve_sdot") as solver:
+            result = plot.transport(a, b)
+        solver.assert_not_called()
+        self.assertEqual(result["w2"], 0)
         self.assertEqual(result["ot_stages"], 0)
-        self.assertEqual(result["w2"], 0.0)
 
-    def assert_approximate_distance(self, a, b, expected):
-        result = plot.transport(a, b, self.grid, 0.01)
-        self.assertTrue(result["converged"], result)
-        self.assertAlmostEqual(result["w2"], expected, delta=0.01 * expected)
-        self.assertLessEqual(result["mass_residual"], 1e-6)
-        return result["w2"]
-
-    @unittest.skipUnless(HAS_MULTISCALE_OT, "MultiScaleOT is unavailable")
+    @requires_scipy
     def test_periodic_seam_and_momentum_translation(self):
-        source = self.cloud([(0, 0, 1)])
-        self.assert_approximate_distance(source, self.cloud([(4, 0, 1)]), 2)
-        self.assert_approximate_distance(source, self.cloud([(0, 7, 1)]), 2 * math.sin(math.pi / 8))
+        a = distribution(self.grid, [(0, 0, 1)])
+        b = distribution(self.grid, [(8, 0, 1)])
+        c = distribution(self.grid, [(0, 7, 1)])
+        self.assert_distance(a, b, 3.75)
+        self.assert_distance(a, c, 2 * math.sin(math.pi / 8))
 
-    @unittest.skipUnless(HAS_MULTISCALE_OT, "MultiScaleOT is unavailable")
-    def test_symmetry_and_different_correlations_with_equal_marginals(self):
-        a = self.cloud([(2, 0, 1), (6, 4, 1)])
-        b = self.cloud([(6, 0, 1), (2, 4, 1)])
-        forward = self.assert_approximate_distance(a, b, 2)
-        backward = self.assert_approximate_distance(b, a, 2)
-        self.assertAlmostEqual(forward, backward)
+    @requires_scipy
+    def test_equal_marginals_with_different_correlations(self):
+        grid = plot.Grid(8, 9, 6)
+        a = distribution(grid, [(2, 0, 1), (6, 4, 1)])
+        b = distribution(grid, [(6, 0, 1), (2, 4, 1)])
+        # The momentum strips are too far apart to exchange mass optimally.
+        # Within each strip the cost is concave around the antipodal angle,
+        # and the optimal coupling reflects angles about the cell centers.
+        value = math.sqrt(2 + 2 * math.sin(grid.dtheta) / grid.dtheta)
+        self.assert_distance(a, b, value)
+        self.assert_distance(b, a, value)
 
-    @unittest.skipUnless(HAS_MULTISCALE_OT, "MultiScaleOT is unavailable")
-    def test_accelerated_scaling_of_nonuniform_momentum_translation(self):
-        grid = plot.Grid(384, 6, 2)
-        a = np.zeros((grid.n_p, grid.n_theta))
-        b = a.copy()
-        a[2] = b[3] = 1 + np.random.default_rng(10).uniform(size=grid.n_theta)
-        source, target = (plot.point_cloud(f, grid, grid) for f in (a, b))
-        with patch.object(convergence_ot, "dual_correction", wraps=convergence_ot.dual_correction) as correction:
-            result = plot.transport(source, target, grid)
-        self.assertTrue(correction.called)
-        self.assertTrue(result["converged"], result)
-        self.assertLessEqual(result["mass_residual"], 1e-6)
-        self.assertAlmostEqual(result["w2"], grid.dp, places=5)
+    @requires_scipy
+    def test_matching_sdot_values_require_a_discretization_correction(self):
+        a = distribution(self.grid, [(0, 0, 1)])
+        b = distribution(self.grid, [(8, 0, 1)])
+        exact = 3.75
+        first = self.assert_distance(a, b, exact)
+        width = self.grid.dtheta / 2
+        # At refinement 1 both comparisons have the same exact squared SDOT
+        # cost. In each coordinate, offsets from the assigned center and
+        # offsets from the optimally assigned endpoints have the same cost.
+        sdot = exact**2 + 2*(1 - math.sin(width)/width) + (self.grid.dp/2)**2/12
+        for placement in ("center", "vertex"):
+            self.assertLess(first[f"{placement}_cost_lower"], sdot)
+            self.assertGreater(first[f"{placement}_cost_upper"], sdot)
+            self.assertGreater(first[f"{placement}_cost_lower"], exact**2)
+        self.assertEqual(first["ot_stages"], 1)
+        self.assertGreater(abs(math.sqrt(sdot) - exact) / exact, .001)
+        refined = self.assert_distance(a, b, exact, .001)
+        self.assertGreater(refined["ot_stages"], 1)
+        self.assertEqual(refined["ot_refine"], 2**(refined["ot_stages"] - 1))
 
-    @unittest.skipUnless(HAS_MULTISCALE_OT, "MultiScaleOT is unavailable")
-    def test_cost_transform_matches_squared_euclidean_dual_projection(self):
-        points = self.cloud([(0, 0, 1), (2, 0, 1), (8, 4, 1)]).points
-        sites = self.cloud([(0, 0, 1), (2, 1, 1), (6, 4, 1), (8, 4, 1)]).points
-        potentials = np.array([1.0, 3.5, -0.25, -2.0])
-        cost = np.sum((points[:, None] - sites[None, :]) ** 2, axis=2)
-        expected = np.min(cost - potentials, axis=1)
-        np.testing.assert_allclose(convergence_ot.squared_cost_transform(points, sites, potentials), expected)
+    def test_diagonal_laguerre_cells_integrate_linear_and_quadratic_costs(self):
+        pieces = convergence_ot.cell_integrals(np.array([0., 1.]), np.array([1., 0.]),
+                                               np.array([0., -1.]), 1., np.zeros(2))
+        np.testing.assert_allclose(pieces, [(0, .5, .25), (1, .5, .25)])
 
-    def test_smallest_masses_are_removed_within_each_half_budget(self):
-        a = self.cloud([(0, 0, 1e-12), (1, 0, 2e-12), (2, 0, 1e-3), (3, 0, 1)])
-        b = self.cloud([(0, 0, 1e-11), (8, 0, 1)])
-        with patch.object(plot, "sinkhorn_stages", return_value=iter([(4, 0), (4, 0)])) as stages:
-            result = plot.transport(a, b, self.grid)
-        self.assertEqual(result["source_points_after_pruning"], 2)
-        self.assertEqual(result["reference_points_after_pruning"], 1)
-        a_points, a_weights, b_points, b_weights, *_ = stages.call_args.args
-        np.testing.assert_array_equal(a_points, a.points[2:])
-        np.testing.assert_array_equal(b_points, b.points[1:])
-        self.assertAlmostEqual(a_weights.sum(), 1)
-        self.assertAlmostEqual(b_weights.sum(), 1)
-        diameter = math.hypot(2, 2 * self.grid.p_max)
-        bound = diameter * (math.sqrt(a.weights[:2].sum()) + math.sqrt(b.weights[0]))
-        tv = 1 - min(a.weights[0], b.weights[0])
-        self.assertAlmostEqual(result["pruning_error_bound"], bound)
-        self.assertLessEqual(bound, 0.1 * plot.DEFAULT_OT_RTOL * self.grid.dp * math.sqrt(tv))
+    @requires_scipy
+    def test_residual_correction_bounds_unbalanced_cost(self):
+        theta = np.array([-.5, .5])
+        p = np.array([0., 1.])
+        sites = convergence_ot.Sites(np.zeros(2), p, np.array([.25, .75]))
 
-    def test_relative_change_controls_epsilon_stages(self):
-        a, b = self.cloud([(0, 0, 1)]), self.cloud([(4, 0, 1)])
-        progress = []
-        with patch.object(plot, "sinkhorn_stages", return_value=iter([(4, 0), (2.25, 0), (1.45**2, 0)])):
-            result = plot.transport(a, b, self.grid, 0.05, on_progress=progress.append)
-        self.assertTrue(result["converged"], result)
-        self.assertEqual(result["ot_stages"], 3)
-        self.assertAlmostEqual(result["ot_epsilon"], self.grid.dp**2 / 16)
-        self.assertAlmostEqual(result["relative_change"], 0.05 / 1.45)
-        self.assertAlmostEqual(result["w2"], 1.45)
-        self.assertTrue(progress[-1].startswith("[STAGE] 3/8 epsilon="))
-        self.assertIn("W₂≈1.45 relative_change=", progress[-1])
+        def stalled(fun, x, **_):
+            fun(x)
+            return SimpleNamespace(message="simulated termination")
 
-    def test_stage_limit_and_mass_residual_failure(self):
-        a, b = self.cloud([(0, 0, 1)]), self.cloud([(4, 0, 1)])
-        costs = [(1.5**n, 0) for n in range(plot.MAX_OT_STAGES)]
-        with patch.object(plot, "sinkhorn_stages", return_value=iter(costs)):
-            result = plot.transport(a, b, self.grid)
-        self.assertFalse(result["converged"])
-        self.assertIsNone(result["w2"])
-        self.assertEqual(result["ot_stages"], 8)
-        self.assertAlmostEqual(result["last_estimate"], math.sqrt(costs[-1][0]))
-        with patch.object(plot, "sinkhorn_stages", return_value=iter([(4, 0), (4, 2e-6)])):
-            result = plot.transport(a, b, self.grid)
-        self.assertFalse(result["converged"])
-        self.assertIsNone(result["w2"])
-        self.assertEqual(result["mass_residual"], 2e-6)
-        self.assertEqual(result["last_estimate"], 2)
-        self.assertIn("residual", result["status"])
+        with patch("scipy.optimize.minimize", side_effect=stalled):
+            result = convergence_ot.solve_sdot(theta, p, np.ones((1, 1)), sites, 5, .01)
+        exact = 2 - 4*math.sin(.5) + (.25**3 + .75**3) / 3
+        self.assertAlmostEqual(result.residual, .25)
+        self.assertLessEqual(result.lower, exact)
+        self.assertGreaterEqual(result.upper, exact)
+        self.assertGreaterEqual(result.upper - result.lower, 5 * result.residual)
+        self.assertIn("mass-residual", result.status)
+
+    def test_more_than_eight_refinements_and_warm_starts(self):
+        a = distribution(self.grid, [(0, 0, 1)])
+        b = distribution(self.grid, [(8, 0, 1)])
+        center, vertex, _ = convergence_ot.reference_sites(b.theta, b.p, b.density, 1)
+        previous = {}
+        subdivisions = []
+
+        def discretize(theta, p, density, refinement):
+            np.testing.assert_array_equal(theta, b.theta)
+            np.testing.assert_array_equal(p, b.p)
+            np.testing.assert_array_equal(density, b.density)
+            subdivisions.append(refinement)
+            return center, vertex, 1 / refinement**2
+
+        def solve(theta, p, density, sites, diameter_squared, budget, warm):
+            np.testing.assert_array_equal(theta, a.theta)
+            np.testing.assert_array_equal(p, a.p)
+            np.testing.assert_array_equal(density, a.density)
+            self.assertEqual(budget, 1 / (4 * subdivisions[-1]**2))
+            key = id(sites)
+            self.assertIs(warm[0] if warm else None, sites if key in previous else None)
+            self.assertIs(warm[1] if warm else None, previous.get(key))
+            potentials = np.full(sites.mass.shape, subdivisions[-1])
+            previous[key] = potentials
+            return convergence_ot.SDOTResult(3.75**2, 3.75**2, 0, potentials)
+
+        with (patch.object(plot, "reference_sites", side_effect=discretize),
+              patch.object(plot, "solve_sdot", side_effect=solve)):
+            result = self.assert_distance(a, b, 3.75, 1e-7, refinement=2)
+        self.assertGreater(result["ot_stages"], 8)
+        self.assertEqual(subdivisions, [2**i for i in range(1, result["ot_stages"] + 1)])
+        self.assertEqual(result["interval_ot_refine"], subdivisions[-1])
+
+    @requires_scipy
+    def test_numerical_anomalies_preserve_last_valid_interval(self):
+        a = distribution(self.grid, [(0, 0, 1)])
+        b = distribution(self.grid, [(8, 0, 1)])
+        first = self.assert_distance(a, b, 3.75)
+        solve = convergence_ot.solve_sdot
+        for failure, text in (
+            (MemoryError(), "out of memory"),
+            (FloatingPointError("coincident boundaries"), "coincident boundaries"),
+            (convergence_ot.SDOTResult(math.nan, 1, 0, np.zeros(1)), "invalid SDOT cost interval"),
+        ):
+            with self.subTest(failure=text):
+                def fail_after_first(*args):
+                    if solver.call_count <= 2:
+                        return solve(*args)
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return failure
+
+                with patch.object(plot, "solve_sdot", side_effect=fail_after_first) as solver:
+                    result = plot.transport(a, b, .001)
+                self.assertFalse(result["converged"])
+                self.assertIsNone(result["w2"])
+                self.assertEqual(result["ot_refine"], 2)
+                self.assertEqual(result["interval_ot_refine"], 1)
+                self.assertEqual(result["ot_stages"], 2)
+                self.assertEqual(result["w2_lower"], first["w2_lower"])
+                self.assertEqual(result["w2_upper"], first["w2_upper"])
+                self.assertIn(text, result["status"])
+
+    def test_subdivision_precision_limit(self):
+        with self.assertRaisesRegex(FloatingPointError, "floating-point resolution"):
+            convergence_ot.subdivide(np.array([1., np.nextafter(1., 2.)]), 2)
 
     def test_invalid_relative_tolerance(self):
         for value in ("0", "-0.1", "1", "2", "nan", "inf"):
             with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()) as stderr:
                 with self.assertRaises(SystemExit) as error:
                     plot.main(["input", "--output", "output", f"--ot-rtol={value}"])
-            self.assertEqual(error.exception.code, 2)
-            self.assertIn("--ot-rtol must be finite", stderr.getvalue())
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("--ot-rtol must be finite", stderr.getvalue())
 
-    @unittest.skipUnless(HAS_MULTISCALE_OT, "MultiScaleOT is unavailable")
-    @unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert is unavailable")
-    def test_cli_reference_selection_and_plot_scales(self):
+
+@unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert is unavailable")
+class PlotConvergenceTest(unittest.TestCase):
+    namespace = "{http://www.w3.org/2000/svg}"
+
+    def make_sweep(self, directory):
+        baseline = dict(dt=.05, n_theta=8, n_p=9, p_max=2., t_eval=0, e=.6, m0=.2)
+        rows = []
+        for series, value in zip(plot.SERIES, (.1, 4, 5, 1.)):
+            for role in ("reference", "comparison"):
+                row = dict.fromkeys(run.MANIFEST_COLUMNS, 0)
+                row.update(baseline, series=series, file=f"{series}_{role}.npz")
+                is_reference = role == "reference"
+                if not is_reference:
+                    row[series] = value
+                f = np.zeros((row["n_p"], row["n_theta"]))
+                f[0 if is_reference else -1, 0] = 1
+                np.savez(directory / row["file"], f=f)
+                rows.append(row)
+        run.write_tsv(directory / run.MANIFEST, run.MANIFEST_COLUMNS, rows)
+
+    def assert_plots_match_tsv(self, rows, prefix):
+        for series, (suffix, _) in plot.PLOTS.items():
+            svg_path = Path(f"{prefix}_{suffix}.svg")
+            png_path = Path(f"{prefix}_{suffix}.png")
+            svg = ET.parse(svg_path)
+            plotted = [row for row in rows if row["series"] == series and row["w2"]
+                       and row["is_reference"] == "False"]
+            grid = svg.find(f'{self.namespace}g[@class="grid"]')
+            self.assertEqual(grid.get("data-x-scale"), "logarithmic")
+            self.assertEqual(grid.get("data-y-scale"), "logarithmic")
+            self.assertEqual(len(svg.findall(f".//{self.namespace}circle")), len(plotted))
+            self.assertEqual(len(svg.findall(f'.//{self.namespace}path[@class="error-bar"]')), len(plotted))
+            for bar, marker, row in zip(svg.findall(f'.//{self.namespace}path[@class="error-bar"]'),
+                                        svg.findall(f".//{self.namespace}circle"), plotted):
+                self.assertEqual(float(bar.get("data-w2-lower")), float(row["w2_lower"]))
+                self.assertEqual(float(bar.get("data-w2-upper")), float(row["w2_upper"]))
+                _, x, y_upper, _, y_lower, *_ = bar.get("d").split()
+                self.assertEqual(x, marker.get("cx"))
+                self.assertLess(float(y_upper), float(marker.get("cy")))
+                self.assertGreater(float(y_lower), float(marker.get("cy")))
+            self.assertTrue(png_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            # The PNG is produced from the very same geometry and scales.
+            rendered = subprocess.check_output(["rsvg-convert"], input=svg_path.read_bytes())
+            self.assertEqual(rendered, png_path.read_bytes())
+
+    @requires_scipy
+    def test_cli_reference_selection_and_error_bars(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            results = root / "results"
+            self.make_sweep(root)
             prefix = root / "convergence"
-            run.main(["--dt", ".05,.1", "--n-theta", "8,16", "--n-p", "9,17",
-                      "--p-max", "2,4", "--output", str(results), "--t-eval", "0"])
-            with (contextlib.redirect_stderr(io.StringIO()) as stderr,
-                  contextlib.redirect_stdout(io.StringIO()) as stdout):
-                plot.main([str(results), "--output", str(prefix), "--ot-refine", "2"])
-            tsv_path = prefix.with_suffix(".tsv")
-            rows = read_tsv(tsv_path)
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                plot.main([directory, "--output", str(prefix), "--ot-refine", "2"])
+            rows = read_tsv(prefix.with_suffix(".tsv"))
             self.assertEqual(len(rows), 8)
-            self.assertEqual(stdout.getvalue(), "")
-            logs = iter(stderr.getvalue().splitlines())
-            self.assertEqual(next(logs), "Running 4 series with 8 comparisons "
-                             "(grid refinement=2, OT relative tolerance=0.05)")
             references = {row["series"]: row for row in rows if row["is_reference"] == "True"}
             self.assertEqual(float(references["dt"]["dt"]), .05)
-            self.assertEqual(int(references["n_theta"]["n_theta"]), 16)
-            self.assertEqual(int(references["n_p"]["n_p"]), 17)
-            self.assertEqual(float(references["p_max"]["p_max"]), 4)
+            self.assertEqual(int(references["n_theta"]["n_theta"]), 8)
+            self.assertEqual(int(references["n_p"]["n_p"]), 9)
+            self.assertEqual(float(references["p_max"]["p_max"]), 2)
             self.assertTrue(all(float(row["w2"]) == 0 for row in references.values()))
-            self.assertTrue(all(int(row["ot_grid_points"]) == 32 * 33 for row in rows))
-            namespace = "{http://www.w3.org/2000/svg}"
-            completed = 0
-            for series, (suffix, _) in plot.PLOTS.items():
-                self.assertEqual(next(logs),
-                                 f'[SERIES] series={series} grid=32x33 baseline={references[series]["file"]}')
-                for row in (row for row in rows if row["series"] == series):
-                    completed += 1
-                    self.assertEqual(next(logs), f'[START] comparison={completed}/8 series={series} '
-                                                 f'{series}={row[series]} file={row["file"]}')
-                    if int(row["ot_stages"]) > 0:
-                        self.assertTrue(next(logs).startswith("[SOLVE] Sparse Sinkhorn"))
-                        for stage in range(1, int(row["ot_stages"]) + 1):
-                            self.assertTrue(next(logs).startswith(f"[STAGE] {stage}/8 epsilon="))
-                    self.assertTrue(next(logs).startswith(f"[DONE] completed={completed}/8 W₂≈{float(row['w2']):.9g}"))
-                svg_path = Path(f"{prefix}_{suffix}.svg")
-                png_path = Path(f"{prefix}_{suffix}.png")
-                self.assertEqual(next(logs), f"[PLOT] Saved SVG {svg_path} and PNG {png_path}")
-                self.assertIn("W₂ approximation", svg_path.read_text())
-                svg = ET.parse(svg_path)
-                grid = svg.find(f'{namespace}g[@class="grid"]')
-                self.assertEqual(grid.get("data-x-scale"), "logarithmic")
-                self.assertEqual(grid.get("data-y-scale"), "linear" if series == "dt" else "logarithmic")
-                self.assertEqual(len(svg.findall(f".//{namespace}circle")), 2 if series == "dt" else 1)
-                self.assertTrue(png_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
-            self.assertRegex(next(logs), r"^Processed 8/8 comparisons with 0 failures in \d+\.\d+s\. TSV: "
-                                         rf"{re.escape(str(tsv_path))}$")
-            self.assertEqual(list(logs), [])
+            for row in rows:
+                self.assertEqual(row["reference_file"], references[row["series"]]["file"])
+                if row["is_reference"] == "False":
+                    self.assertEqual(int(row["ot_refine"]), 2)
+                    self.assertLessEqual(float(row["relative_error_bound"]), .05)
+                    self.assertGreater(float(row["solve_seconds"]), 0)
+            self.assertIn("[STAGE] 1 subdivisions=2", stderr.getvalue())
+            self.assertIn("Processed 8/8 comparisons with 0 failures", stderr.getvalue())
+            self.assert_plots_match_tsv(rows, prefix)
 
-    @unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert is unavailable")
-    def test_cli_excludes_failed_comparisons_and_writes_all_outputs(self):
+    @requires_scipy
+    def test_cli_excludes_failed_comparison_and_writes_all_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            results = root / "results"
+            self.make_sweep(root)
             prefix = root / "convergence"
-            with contextlib.redirect_stderr(io.StringIO()):
-                run.main([*SWEEP, "--output", str(results), "--t-eval", "1"])
-            costs = [(1.5**n, 0) for n in range(plot.MAX_OT_STAGES)]
-            with (patch.object(plot, "sinkhorn_stages", side_effect=[iter(costs), iter([(4, 0), (4, 0)]),
-                                                                   iter([(9, 0), (9, 0)])]),
+            wide = convergence_ot.SDOTResult(13, 16, .01, np.zeros(1))
+            solve = convergence_ot.solve_sdot
+
+            def fail_dt(*args):
+                if solver.call_count <= 2:
+                    return wide
+                if solver.call_count == 3:
+                    raise MemoryError
+                return solve(*args)
+
+            with (patch.object(plot, "solve_sdot", side_effect=fail_dt) as solver,
                   contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error):
-                plot.main([str(results), "--output", str(prefix)])
+                plot.main([directory, "--output", str(prefix)])
             self.assertEqual(error.exception.code, 1)
             logs = stderr.getvalue()
-            self.assertLess(logs.index("[ERROR] series=dt"), logs.index("[START] comparison=3/7"))
-            self.assertIn("Processed 7/7 comparisons with 1 failures", logs)
+            self.assertLess(logs.index("[ERROR] series=dt"), logs.index("[START] comparison=3/8"))
+            self.assertIn("Processed 8/8 comparisons with 1 failures", logs)
             rows = read_tsv(prefix.with_suffix(".tsv"))
-            self.assertEqual(len(rows), 7)
-            self.assertEqual(rows[1]["converged"], "False")
-            self.assertEqual(rows[1]["w2"], "")
-            self.assertNotEqual(rows[1]["last_estimate"], "")
-            self.assertEqual(rows[2]["w2"], "2.0")
-            for suffix, _ in plot.PLOTS.values():
-                self.assertTrue(Path(f"{prefix}_{suffix}.svg").is_file())
-                self.assertTrue(Path(f"{prefix}_{suffix}.png").is_file())
-            dt_chart = ET.parse(f"{prefix}_dt.svg")
-            self.assertEqual(len(dt_chart.findall(".//{http://www.w3.org/2000/svg}circle")), 2)
+            failed = next(row for row in rows if row["converged"] == "False")
+            self.assertEqual(failed["series"], "dt")
+            self.assertEqual(failed["w2"], "")
+            self.assertEqual(failed["ot_refine"], "2")
+            self.assertEqual(failed["interval_ot_refine"], "1")
+            self.assertLess(float(failed["w2_lower"]), 3.75)
+            self.assertGreater(float(failed["w2_upper"]), 3.75)
+            self.assertEqual(failed["status"], "out of memory")
+            self.assert_plots_match_tsv(rows, prefix)
 
-    @unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert is unavailable")
+    @requires_scipy
+    def test_cli_uses_linear_axis_when_a_non_reference_distance_is_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.make_sweep(root)
+            prefix = root / "convergence"
+            shutil.copyfile(root / "dt_reference.npz", root / "dt_comparison.npz")
+            with contextlib.redirect_stderr(io.StringIO()):
+                plot.main([directory, "--output", str(prefix)])
+            dt = ET.parse(f"{prefix}_dt.svg")
+            grid = dt.find(f'{self.namespace}g[@class="grid"]')
+            self.assertEqual(grid.get("data-y-scale"), "linear")
+            self.assertEqual(len(dt.findall(f".//{self.namespace}circle")), 2)
+
     def test_cli_reports_missing_comparison_file_once_and_preserves_fatal_exit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

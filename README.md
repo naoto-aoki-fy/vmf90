@@ -21,7 +21,7 @@ Requirements
 
 - GNU Make and gfortran to build the shared library on Linux.
 - Python 3.10 or later and NumPy for the Python wrapper and regression tests.
-- MultiScaleOT 0.3.8, SciPy, and `rsvg-convert` for `plot_convergence.py`.
+- SciPy and `rsvg-convert` for `plot_convergence.py`.
 
 Usage
 -----
@@ -151,13 +151,19 @@ python3 plot_convergence.py results --output convergence --ot-rtol 0.05 --ot-ref
 ```
 
 The plot command writes `convergence.tsv` and four SVG/PNG pairs with the
-`convergence` prefix. It estimates the joint W₂ distance using multiscale
-sparse Sinkhorn. `--ot-rtol` controls the relative change between consecutive
-estimates and accepts values strictly between 0 and 1. The default is `0.05`.
-Comparisons that fail convergence have a blank `w2` in the TSV and are omitted
-from the plots. The command writes the outputs before returning status 1.
-Use `--t-eval 0` on the run command to compare the initial distributions.
-See the [solver setup, numerical method, and output fields](doc/convergence.md).
+`convergence` prefix. Semi-discrete optimal transport bounds the joint W₂
+distance between the continuous distributions reconstructed from the snapshots.
+The plots show the estimated distance and its asymmetric error bars.
+`--ot-rtol` sets the maximum relative error with respect to that distance
+(default `0.05`, strictly between 0 and 1). `--ot-refine` sets the initial
+number of subdivisions per reference cell along each axis (default `1`).
+The command doubles that number until the interval meets the tolerance.
+
+Failed comparisons retain their last valid interval and failure reason in the
+TSV. They have a blank `w2` and are omitted from the plots. The command writes
+the outputs before returning status 1. Use `--t-eval 0` on the run command to
+compare the initial distributions. See the
+[numerical method, scope of the guarantee, and output fields](doc/convergence.md).
 
 Documentation
 -------------

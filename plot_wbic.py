@@ -82,8 +82,8 @@ def render_svg(title, direction, fixed_parameter, points, log_y):
                         parameters, points, log_y)
 
 
-def render_chart(title, x_label, y_label, parameters, points, log_y, *, x_values=None):
-    """Render a chart from sorted parameter and distance pairs."""
+def render_chart(title, x_label, y_label, parameters, points, log_y, *, x_values=None, intervals=None):
+    """Render a chart from sorted parameter and distance pairs with optional bounds."""
     width, height = 820, 510
     left, right, top, bottom = 122, 780, 106, 422
     if x_values is None:
@@ -95,9 +95,13 @@ def render_chart(title, x_label, y_label, parameters, points, log_y, *, x_values
     xs = {count: left + (right - left) * (math.log10(count) - x_min) / (x_max - x_min)
           for count in x_values}
 
+    extents = [distance for _, distance in points]
+    if intervals is not None:
+        extents = [bound for pair in intervals for bound in pair]
     if log_y:
-        y_values = [math.log10(distance) for _, distance in points]
-        low, high = (min(y_values), max(y_values)) if y_values else (-1.0, 1.0)
+        scale_y = math.log10
+        levels = [scale_y(distance) for distance in extents]
+        low, high = (min(levels), max(levels)) if levels else (-1.0, 1.0)
         y_padding = max((high - low) * 0.06, 0.12)
         y_min, y_max = low - y_padding, high + y_padding
         if high - low >= 2.0:
@@ -110,8 +114,11 @@ def render_chart(title, x_label, y_label, parameters, points, log_y, *, x_values
         y_ticks = [(level, f"{10.0**level:.3g}") for level in levels]
     else:
         # Scale by the maximum first to keep the coordinates well-conditioned.
-        maximum = max((distance for _, distance in points), default=0.0) or 1.0
-        y_values = [distance / maximum for _, distance in points]
+        maximum = max(extents, default=0.0) or 1.0
+
+        def scale_y(distance):
+            return distance / maximum
+
         y_min, y_max = 0.0, 1.08
         y_ticks = [(i / 4, f"{(i / 4) * maximum:.3g}") for i in range(5)]
 
@@ -129,9 +136,16 @@ def render_chart(title, x_label, y_label, parameters, points, log_y, *, x_values
         y_grid.append(f'<line x1="{left}" y1="{y:.2f}" x2="{right}" y2="{y:.2f}"/>')
         y_grid.append(f'<text x="{left - 13}" y="{y:.2f}" text-anchor="end" dy="0.35em">{label}</text>')
 
-    coordinates = [(xs[count], y_position(value)) for (count, _), value in zip(points, y_values)]
+    coordinates = [(xs[count], y_position(scale_y(distance))) for count, distance in points]
     segments = " ".join(f"{x:.2f},{y:.2f}" for x, y in coordinates)
     markers = "\n".join(f'<circle cx="{x:.2f}" cy="{y:.2f}" r="3.5"/>' for x, y in coordinates)
+    bars = []
+    if intervals is not None:
+        for (x, _), (lower, upper) in zip(coordinates, intervals):
+            y0, y1 = y_position(scale_y(upper)), y_position(scale_y(lower))
+            bars.append(f'<path class="error-bar" data-w2-lower="{lower:.17g}" data-w2-upper="{upper:.17g}" '
+                        f'd="M {x:.2f} {y0:.2f} V {y1:.2f} '
+                        f'M {x-5:.2f} {y0:.2f} h 10 M {x-5:.2f} {y1:.2f} h 10"/>')
     scale = "logarithmic" if log_y else "linear"
     empty = (f'<text x="{(left + right) / 2}" y="{(top + bottom) / 2}" text-anchor="middle">'
              'No verified non-reference distances to plot</text>') if not points else ""
@@ -160,6 +174,9 @@ def render_chart(title, x_label, y_label, parameters, points, log_y, *, x_values
   {empty}
   <polyline points="{segments}" fill="none" stroke="#176c78" stroke-width="2"
             stroke-linejoin="round"/>
+  <g fill="none" stroke="#176c78" stroke-width="1.5">
+    {"".join(bars)}
+  </g>
   <g fill="#176c78" stroke="#ffffff" stroke-width="1">
     {markers}
   </g>

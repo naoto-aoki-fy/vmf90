@@ -45,140 +45,153 @@ half a momentum interval each, so their reconstructed density is twice the
 solver sample value for the same cell mass. The same reconstruction applies
 to both sampling modes.
 
-Each sweep uses its own evaluation grid on the angular circle and the largest
-momentum domain in the sweep. Its base angular count is the largest angular
-count. Its base number of momentum intervals is
-`ceil(2 * max(p_max) / min(dp))`. A refinement factor multiplies the angular
-count and the number of momentum intervals. A separable overlap calculation
-integrates the source density over each evaluation cell, splitting the angular
-seam when necessary and using zero density outside the source momentum
-domain. Clipping and the linear transfer are followed by normalization to unit
-mass. Every positive evaluation-cell mass is assigned to the corresponding
-grid point, including any positive mass at momentum endpoints. Finer grids
-reduce the discretization of the reconstructed density into point masses.
+The plot script normalizes the reconstructed density to unit mass. Each
+distribution retains its original cells and has zero density outside its
+momentum domain. To detect identical distributions, the script compares the
+piecewise-constant densities on the common partition of the two grids. It
+accounts for the angular seam, different momentum extents, and the overall
+normalization. Identical distributions have W₂ = 0.
 
-## Joint optimal transport and reporting
+## Semi-discrete optimal transport
 
-The cost is the squared Euclidean distance between points
-`(cos(theta), sin(theta), p)`, which equals
-`2*(1 - cos(theta - theta')) + (p - p')**2`. This uses the full joint
-distribution. It captures dependence between angle and momentum and treats
-points on either side of the angular seam as neighbors.
+The cost is the squared Euclidean distance between the embedded points
+`(cos(theta), sin(theta), p)`. It uses the joint distribution and is periodic
+in angle.
 
-### Solver setup
+$$
+c(x,y)=2(1-\cos(\theta-\theta'))+(p-p')^2.
+$$
 
-MultiScaleOT 0.3.8 uses C++ and Eigen for its sparse transport kernels. On
-Rocky Linux 9 with an existing Python 3.12 virtual environment, install the
-system headers and then build into that environment. The build also needs
-G++, CMake, and Make.
+The comparison distribution remains continuous. The script subdivides each
+reference cell along both axes, including the actual half-width intervals at
+the momentum endpoints. It computes two discrete reference distributions.
+One assigns each subcell's mass to its center. The other distributes the mass
+equally among its four vertices. Shared vertices, including the same angular
+vertex reached across the seam, are combined.
 
-```bash
-sudo dnf --enablerepo=crb install python3.12-devel eigen3-devel
-uv pip install --python .venv/bin/python3.12 scipy setuptools wheel
-uv pip install --python .venv/bin/python3.12 --no-build-isolation MultiScaleOT==0.3.8
-```
+### Squared-cost bounds for a discrete reference
 
-See the [MultiScaleOT installation guide](https://bernhard-schmitzer.github.io/MultiScaleOT/build/html/installation.html).
+For reference masses $b_k$ at sites $y_k$ and continuous source $\mu$,
+the semi-discrete dual maximizes the functional below.
+[Kitagawa, Mérigot, and Thibert](https://arxiv.org/abs/1603.05579)
 
-### Pruning and precision
+$$
+F(\psi)=\sum_k b_k\psi_k+
+\int \min_k [c(x,y_k)-\psi_k]\,d\mu(x).
+$$
 
-For the common evaluation grid, the minimum spacing between distinct points
-is `h = min(2*sin(pi/n_theta), dp)`. The diameter is bounded by
-`D = hypot(2, 2*p_max)`. With unit masses, total variation `TV` is half the L¹
-difference on that grid. At least `TV` mass must travel between distinct
-points, so `L = h*sqrt(TV)` is a lower bound on W₂. Identical masses on the
-shared grid give W₂ = 0 by the identity coupling.
+The minimizing sites define the Laguerre cells. The script linearly
+interpolates the angular part of each site cost on intervals within each
+source angular cell. On each interval the quadratic term in the source
+momentum cancels in pairwise site comparisons. Each Laguerre cell intersects
+a source rectangle in a polygon defined by affine half-planes. Its area
+gives the assigned mass, and its first and second moments give the integrated
+cost. SciPy's limited-memory BFGS optimizer uses the difference between
+requested and assigned site masses as the dual gradient. Each placement at a
+new stage starts from the potentials of its nearest previous-stage sites in
+the embedded metric.
 
-The code removes the smallest positive masses on each side up to a per-side
-mass budget of `(0.05 * ot_rtol * L / D)**2` and normalizes the remaining
-weights. Removing mass `δ` and renormalizing leaves total variation `δ`
-from the original distribution, so a coupling can move that amount at cost
-at most `D**2` per unit mass. Applying the triangle inequality for W₂ on both
-sides bounds the absolute distance change by
-`D * (sqrt(δ_source) + sqrt(δ_reference))`, at most `0.1 * ot_rtol * L`.
+The absolute angular second derivative is bounded by 2. At position
+$t$ within an interpolation interval of width $h$, the pointwise
+absolute error for every site is at most $t(h-t)$. Its uniform average
+is $h^2/6$. The same site-independent error envelope applies to the
+pointwise minimum in the dual and to the cost of each assigned polygon.
+Thus the total error allowance is $E=\sum_j a_jh_j^2/6$, where
+$a_j$ is the source mass in angular interval $j$.
 
-MultiScaleOT builds adaptive trees for the retained point clouds and solves
-balanced Sinkhorn problems over sparse kernels from coarse to fine. Centers
-and radii are tightened using the occupied descendants. Larger
-layers accelerate balancing with damped Newton updates of the same entropic
-dual on the sparse support. The updates use the target tree to precondition
-the sparse linear solve. The refined duals are projected before the first
-finest-grid solve at `epsilon = h**2 / 4`. A lifted nearest-neighbor search
-accelerates this projection on the largest supports. Subsequent
-stages halve `epsilon` and reuse the dual potentials. Each estimate is the
-square root of `getScoreTransportCost()`. A stage must satisfy the L¹ mass
-residual tolerance `min(1e-6, 0.01 * ot_rtol)` on both sides. The comparison
-stops when `abs(current - previous) / current <= ot_rtol`, with a maximum of
-eight stages. **Successive estimates can agree to the specified tolerance
-while both differ from the true W₂ by more than that tolerance.** The
-pruning bound applies to the effect of pruning alone.
+The interpolated dual minus $E$ is a lower bound on the exact squared
+SDOT cost. The partition already transports all source mass. If its site
+masses differ from the prescribed ones by total variation $\delta$
+(half the L¹ difference), reassign at most $\delta$ of the source
+mass from excess sites to deficit sites. Removing the original assignments
+only decreases the cost, and each new assignment costs at most
+$D^2=4+(p_{\max}-p_{\min})^2$, where the momentum span covers both
+domains. The interpolated transport cost plus $E+D^2\delta$ is
+therefore an upper bound. The stage targets $E$ and $D^2\delta$
+of at most $B/8$ each, using the reference error allowance $B$
+below. Both budgets shrink with refinement.
 
-### Output
+### Correction for the continuous reference
+
+For a reference subcell of mass $m_i$ and widths
+$\Delta\theta_i,\Delta p_i$, the variance of each uniform coordinate
+is its squared width divided by 12. Define
+
+$$
+B=\sum_i m_i\frac{\Delta\theta_i^2+\Delta p_i^2}{12}.
+$$
+
+The second derivatives in the reference coordinates are
+$2\cos(\theta-\theta')$ and 2, and there are no mixed terms.
+For the center placement, lift a coupling by replacing each center with an
+independent uniform draw from its subcell. The first-order terms about the
+center average to zero. Taylor's upper bound on the cost increase is the
+sum of the coordinate variances, which gives $B$ after weighting by
+mass.
+
+For the vertex placement, round the reference point independently in each
+coordinate to a subcell endpoint with the linear interpolation weights.
+This preserves its conditional mean and sends one quarter of each subcell's
+mass to each vertex. Inside a coordinate interval $[l,r]$, the
+conditional variance of the rounded coordinate at $z$ is
+$(z-l)(r-z)$. Its uniform average is $(r-l)^2/6$. Applying
+the same Taylor bound to a coupling with the continuous reference increases
+its cost by at most $2B$. The argument uses an unwrapped angle within
+each subcell and the periodic cost at its vertices.
+
+With $C_{\rm upper}$ from the center SDOT and $V_{\rm lower}$
+from the vertex SDOT, the resulting continuous-distance interval is
+
+$$
+L=\sqrt{\max(0,V_{\rm lower}-2B)}\le W_2\le
+\sqrt{C_{\rm upper}+B}=U.
+$$
+
+The raw SDOT values can agree even when both miss the continuous W₂. The
+script doubles the number of subdivisions along both reference axes until
+$L>0$ and $\varepsilon_{\rm rel}=(U-L)/(U+L)$ is within
+`--ot-rtol`. There is no configured limit on refinement stages or sites.
+It reports $2LU/(L+U)$, the estimate that balances the relative errors
+at $L$ and $U$.
+
+**Scope of the guarantee.** The interval accounts for reference discretization,
+angular interpolation, and incomplete SDOT optimization between the
+continuous distributions reconstructed from the saved densities. The
+analysis uses exact arithmetic. Double-precision rounding and errors from
+the original Vlasov time evolution are outside the guarantee.
+
+## Output
 
 `convergence.tsv` repeats the snapshot metadata for each series membership.
-It records the reference file, signed total mass and unsigned negative mass,
-and the evaluation-grid dimensions. `source_points` and `reference_points`
-count positive weights before pruning. `source_points_after_pruning` and
-`reference_points_after_pruning` count retained weights. `solve_seconds`
-includes pruning, the solver, and the residual checks.
+It records the selected reference file, signed total mass, and unsigned
+negative mass before clipping.
 
 | Field | Meaning |
 | --- | --- |
-| `w2` | Approximate W₂ for a successful comparison |
-| `ot_rtol` | Requested relative tolerance |
-| `ot_epsilon` | Final attempted ε |
-| `ot_stages` | Number of stages attempted, zero for identical distributions |
-| `relative_change` | Relative change to the preceding estimate, when available |
-| `mass_residual` | Maximum of the two final L¹ marginal residuals, when available |
-| `pruning_error_bound` | Absolute distance-error bound from pruning |
-| `last_estimate` | Most recent estimate that passed the mass residual check |
-| `converged` | Whether the comparison met its stopping conditions |
-| `status` | Comparison outcome or reason for failure |
+| `w2` | Relative-error-minimizing estimate for a successful comparison |
+| `w2_lower`, `w2_upper` | Continuous-distance interval |
+| `relative_error_bound` | Worst relative error over that interval for the harmonic-mean estimate |
+| `center_cost_lower`, `center_cost_upper` | Squared SDOT cost interval for center placement |
+| `vertex_cost_lower`, `vertex_cost_upper` | Squared SDOT cost interval for vertex placement |
+| `ot_rtol` | Requested relative error tolerance |
+| `ot_refine` | Last attempted subdivisions per reference cell along each axis |
+| `ot_stages` | Number of attempted stages |
+| `interval_ot_refine` | Subdivision count that produced the last valid interval |
+| `mass_residual` | Larger total variation residual of the two placements at the last valid stage |
+| `solve_seconds` | Elapsed comparison time in seconds |
+| `converged`, `status` | Outcome and reason |
 
-Each stage logs ε, its W₂ estimate, the relative change, and elapsed time to
-standard error. A failed comparison leaves `w2` blank and is omitted from
-the plot. The command completes the remaining comparisons and writes the
-TSV and four SVG/PNG pairs before returning exit status 1.
+For identical distributions the script reports a zero distance and a zero
+interval, with no SDOT stages. Each valid stage logs its continuous-distance
+interval, relative error bound, and elapsed time. If the solver encounters a
+numerical anomaly, a memory allocation failure, or a floating-point
+precision limit, the TSV retains the last valid interval and the reason for
+failure. The estimate remains blank. The command omits failed comparisons
+from the plots and exits with status 1 after writing all results. Fatal input
+or output errors use status 2.
 
-The horizontal axis is logarithmic. The vertical axis shows approximate W₂
-on a logarithmic scale with the reference omitted unless a non-reference
-distance is zero, in which case the axis is linear and includes the reference.
-
-## Benchmarks
-
-The 320×465 benchmark compares snapshots at `t = 1`, `p_max = 4`, and
-`dt = 0.05` versus `0.025` with 80,743 and 80,613 positive weights. The exact
-control run reproduced W₂ = 0.0033809840084, with 79.8 s to solve and 8.0 s to
-verify on four threads, and 205 MiB peak resident memory.
-
-The MultiScaleOT runs used Python 3.12.16, NumPy 2.5.5, SciPy 1.18.1, one
-OpenBLAS thread, and the default evaluation grid on an Intel Core i7-6700K.
-The comparison times are elapsed times from runs that overlapped with other
-validation jobs. Peak resident memory covers the plot command, including
-reading snapshots and writing output.
-
-| `--ot-rtol` | Approximate W₂ | Absolute error | Relative error | Stages | Comparison time | Peak RSS |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.1 | 0.00338232283 | 1.339 × 10⁻⁶ | 0.0396% | 3 | 49.4 s | 182 MiB |
-| 0.05 | 0.00338229163 | 1.308 × 10⁻⁶ | 0.0387% | 3 | 35.2 s | 184 MiB |
-| 0.01 | 0.00338231494 | 1.331 × 10⁻⁶ | 0.0394% | 3 | 64.5 s | 194 MiB |
-
-The saved 1024×1024 sweep contains ten non-reference comparisons across the
-four series. The momentum-domain series uses a 1024×1025 evaluation grid
-because its finest momentum spacing is slightly smaller than the reference
-spacing. At `--ot-rtol 0.05`, pruning the `dt = 0.025` and `0.0125` pair
-reduced 553,532 and 553,755 positive weights to 81,826 and 86,845.
-
-All ten comparisons reached the 5% relative-change criterion and the `1e-6`
-L¹ marginal residual tolerance. Cases ran in parallel and peak resident
-memory is the largest observed for any comparison in the series.
-
-| Series | Converged comparisons | Comparison time | Peak RSS |
-| --- | ---: | ---: | ---: |
-| `dt` | 3/3 | 115–273 s | 403 MiB |
-| `n_theta` | 3/3 | 214–626 s | 592 MiB |
-| `n_p` | 3/3 | 156–1,251 s | 939 MiB |
-| `p_max` | 1/1 | 245 s | 497 MiB |
-
-The `n_p = 128` comparison accounts for the longest solve. It retained
-369,222 positive source weights and 83,324 reference weights after pruning.
+Each SVG and its PNG rendering use the same asymmetric error bars, with
+endpoints at the continuous-distance bounds. The horizontal axis is
+logarithmic. The vertical axis is logarithmic and omits the reference at
+zero, unless a non-reference distance is zero. In that case the axis is
+linear and includes the reference.
